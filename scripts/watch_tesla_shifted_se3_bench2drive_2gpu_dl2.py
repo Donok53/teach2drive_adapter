@@ -15,7 +15,7 @@ from typing import Dict, List, Optional
 
 DEFAULT_RUN_DIR = Path(
     "/media/aimlab/HDD00/users/byeongjae/workspace/teach2drive/data/runs/"
-    "eval_bench2drive_tesla_shifted_se3_220_2gpu_seed0_v4_20260826"
+    "eval_bench2drive_tesla_shifted_se3_220_2gpu_seed0_v5_20260826"
 )
 OFFICIAL_TOTAL = 220
 SHARD_TOTAL = 55
@@ -119,7 +119,7 @@ def render(run_dir: Path) -> str:
     infractions = infraction_counts(all_records)
 
     lines = [
-        "Bench2Drive Adapted TF++ — Tesla / shifted RGB / SE(3) ensemble / 2 GPU",
+        "Bench2Drive Adapted TF++ — Tesla / shifted RGB+LiDAR / SE(3) ensemble / 2 GPU",
         f"Updated: {(datetime.now(timezone.utc) + timedelta(hours=9)).strftime('%Y-%m-%d %H:%M:%S KST')}",
         "",
         f"PROGRESS             {bar(done, OFFICIAL_TOTAL)} {done:3d}/{OFFICIAL_TOTAL}  ({done * 100.0 / OFFICIAL_TOTAL:5.1f}%)",

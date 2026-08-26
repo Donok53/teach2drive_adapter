@@ -13,7 +13,7 @@ RUNTIME_CARLA=${DATA_ROOT}/runtime/carla_py310
 IMAGE=${IMAGE:-teach2drive-eval-py310:dl2}
 
 TRAIN_RUN=${TRAIN_RUN:-tesla_ensemble_spatial_se3_policy_v3_20260826}
-RUN_NAME=${RUN_NAME:-eval_bench2drive_tesla_shifted_se3_220_2gpu_seed0_v4_20260826}
+RUN_NAME=${RUN_NAME:-eval_bench2drive_tesla_shifted_se3_220_2gpu_seed0_v5_20260826}
 RUN_DIR=${DATA_ROOT}/runs/${RUN_NAME}
 RESULT_DIR=${RUN_DIR}/results
 METRIC_DIR=${RUN_DIR}/metric_data
@@ -29,7 +29,7 @@ CONTAINER_B2D=${CONTAINER_GARAGE}/Bench2Drive
 CONTAINER_RUN=${CONTAINER_DATA}/runs/${RUN_NAME}
 CONTAINER_TEAM_CONFIG=${CONTAINER_DATA}/checkpoints/transfuserpp/pretrained_models/all_towns
 CONTAINER_AGENT=${CONTAINER_ADAPTER}/scripts/tfpp_ensemble_spatial_calibration_bench2drive_agent.py
-CONTAINER_RIG=${CONTAINER_ADAPTER}/configs/tesla_shifted_camera_canonical_lidar.json
+CONTAINER_RIG=${CONTAINER_ADAPTER}/configs/tesla_shifted_camera_shifted_lidar.json
 CONTAINER_OVERRIDES=${CONTAINER_ADAPTER}/scripts/bench2drive_overrides
 CONTAINER_CHECKPOINTS=${CONTAINER_DATA}/runs/${TRAIN_RUN}/train/model_0030_1/best_model.pt:${CONTAINER_DATA}/runs/${TRAIN_RUN}/train/model_0030_0/best_model.pt:${CONTAINER_DATA}/runs/${TRAIN_RUN}/train/model_0030_2/best_model.pt
 
@@ -39,7 +39,7 @@ for required in \
   "${CARLA_ROOT}/CarlaUE4.sh" \
   "${ADAPTER_ROOT}/scripts/tfpp_ensemble_spatial_calibration_bench2drive_agent.py" \
   "${ADAPTER_ROOT}/scripts/bench2drive_overrides/sitecustomize.py" \
-  "${ADAPTER_ROOT}/configs/tesla_shifted_camera_canonical_lidar.json" \
+  "${ADAPTER_ROOT}/configs/tesla_shifted_camera_shifted_lidar.json" \
   "${DATA_ROOT}/checkpoints/transfuserpp/pretrained_models/all_towns/config.json" \
   "${DATA_ROOT}/checkpoints/transfuserpp/pretrained_models/all_towns/model_0030_0.pth" \
   "${DATA_ROOT}/checkpoints/transfuserpp/pretrained_models/all_towns/model_0030_1.pth" \
@@ -67,14 +67,14 @@ print("validated 4 Bench2Drive shards x 55 routes = 220")
 PY
 
 cat > "${RUN_DIR}/MANIFEST.txt" <<EOF
-condition=Tesla Model 3 + shifted front camera + canonicalized LiDAR + checkpoint-specific SE(3) adapters
+condition=Tesla Model 3 + shifted front camera + shifted roof LiDAR + checkpoint-specific SE(3) adapters
 ego_vehicle=vehicle.tesla.model3 (process-local Bench2Drive hero override)
 team_agent=${CONTAINER_AGENT}
 team_config=${CONTAINER_TEAM_CONFIG}
 ensemble=model_0030_1.pth,model_0030_0.pth,model_0030_2.pth
 adapter_checkpoints=${CONTAINER_CHECKPOINTS}
 camera_pos=1.25,0.0,1.95 camera_rot=0,0,0 camera_fov=110
-lidar_pos=0,0,2.5 lidar_rot=0,0,-90
+lidar_pos=0.2,0,2.35 lidar_rot=0,0,-90 (TF++ deterministically transforms points to ego frame)
 routes=Bench2Drive220 tfpp_traj, 4 shards x 55
 gpu0=physical CUDA GPU0, Vulkan graphicsadapter1, shards 0 then 2
 gpu1=physical CUDA GPU1, Vulkan graphicsadapter0, shards 1 then 3
