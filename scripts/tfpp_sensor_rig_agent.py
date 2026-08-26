@@ -59,9 +59,56 @@ def _load_layout() -> tuple[str, Mapping[str, Any]]:
   return rig, _BUILTIN_RIGS[rig]
 
 
+def _setup_with_pinned_model_order(setup_fn, path_to_conf_file, **kwargs):
+  """Make TF++ ensemble loading independent of filesystem directory order."""
+
+  requested = [
+      item.strip() for item in os.environ.get("TFPP_MODEL_ORDER", "").split(",") if item.strip()
+  ]
+  if not requested:
+    return setup_fn(path_to_conf_file, **kwargs)
+  original_listdir = os.listdir
+  config_path = Path(path_to_conf_file).expanduser().resolve()
+  pinned_names: list[str] = []
+
+  def pinned_listdir(path):
+    names = original_listdir(path)
+    try:
+      is_config = Path(path).expanduser().resolve() == config_path
+    except (OSError, TypeError, ValueError):
+      is_config = False
+    if not is_config:
+      return names
+    missing = [name for name in requested if name not in names]
+    if missing:
+      raise ValueError(f"TFPP_MODEL_ORDER entries are missing from {config_path}: {missing}")
+    requested_set = set(requested)
+    ordered = requested + [name for name in names if name not in requested_set]
+    pinned_names[:] = ordered
+    return ordered
+
+  os.listdir = pinned_listdir
+  try:
+    result = setup_fn(path_to_conf_file, **kwargs)
+  finally:
+    os.listdir = original_listdir
+  agent = getattr(setup_fn, "__self__", None)
+  if agent is not None:
+    agent._tfpp_model_file_order = [
+        name for name in pinned_names if name.startswith("model") and name.endswith(".pth")
+    ]
+  print(f"[SensorRigAgent] pinned model order={requested}", flush=True)
+  return result
+
+
 class SensorRigAgent(SensorAgent):
   def setup(self, path_to_conf_file, route_index=None, traffic_manager=None):
-    super().setup(path_to_conf_file, route_index=route_index, traffic_manager=traffic_manager)
+    _setup_with_pinned_model_order(
+        super().setup,
+        path_to_conf_file,
+        route_index=route_index,
+        traffic_manager=traffic_manager,
+    )
     self._apply_sensor_rig()
     # spec-based feedforward steering correction (scale lateral-PID steer command).
     try:

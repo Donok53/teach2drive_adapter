@@ -1,5 +1,12 @@
 # Teach2Drive Adapter
 
+## Latest validated sensor-calibration result
+
+The checkpoint-specific TF++ ensemble SE(3) adapter, its paired
+teacher/student objective, exact DL2 reproduction commands, and the Tesla
+shifted-sensor closed-loop result are documented in
+[`docs/ensemble_se3_tesla_joint_shift_20260826.md`](docs/ensemble_se3_tesla_joint_shift_20260826.md).
+
 ## Current experiment handoff
 
 The latest vehicle-adaptation status, successful and failed experiments, the
