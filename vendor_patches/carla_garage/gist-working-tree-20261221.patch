@@ -1,0 +1,392 @@
+diff --git a/Bench2Drive/leaderboard/leaderboard/leaderboard_evaluator.py b/Bench2Drive/leaderboard/leaderboard/leaderboard_evaluator.py
+index 0aa615e..eda0a64 100644
+--- a/Bench2Drive/leaderboard/leaderboard/leaderboard_evaluator.py
++++ b/Bench2Drive/leaderboard/leaderboard/leaderboard_evaluator.py
+@@ -206,11 +206,12 @@ class LeaderboardEvaluator(object):
+         """
+         self.carla_path = os.environ["CARLA_ROOT"]
+         args.port = find_free_port(args.port)
+-        cmd1 = f"{os.path.join(self.carla_path, 'CarlaUE4.sh')} -RenderOffScreen -nosound -carla-rpc-port={args.port} -graphicsadapter={args.gpu_rank}"
++        server_args = os.environ.get("CARLA_SERVER_ARGS", "-fps=10 -quality-level=Low")
++        cmd1 = f"{os.path.join(self.carla_path, 'CarlaUE4.sh')} -RenderOffScreen -nosound {server_args} -carla-rpc-port={args.port} -graphicsadapter={args.gpu_rank}"
+         self.server = subprocess.Popen(cmd1, shell=True, preexec_fn=os.setsid)
+         print(cmd1, self.server.returncode, flush=True)
+         atexit.register(os.killpg, self.server.pid, signal.SIGKILL)
+-        time.sleep(60)
++        time.sleep(float(os.environ.get("CARLA_STARTUP_SLEEP", "60")))
+             
+         attempts = 0
+         num_max_restarts = 20
+diff --git a/Bench2Drive/leaderboard/leaderboard/scenarios/route_scenario.py b/Bench2Drive/leaderboard/leaderboard/scenarios/route_scenario.py
+index 8cf21c3..1a6558a 100644
+--- a/Bench2Drive/leaderboard/leaderboard/scenarios/route_scenario.py
++++ b/Bench2Drive/leaderboard/leaderboard/scenarios/route_scenario.py
+@@ -146,7 +146,9 @@ class RouteScenario(BasicScenario):
+         elevate_transform = self.route[0][0]
+         elevate_transform.location.z += 0.5
+ 
+-        ego_vehicle = CarlaDataProvider.request_new_actor('vehicle.lincoln.mkz_2020',
++        ego_vehicle_model = os.environ.get('EGO_VEHICLE_MODEL', 'vehicle.lincoln.mkz_2020')
++        print("RouteScenario ego_vehicle_model={}".format(ego_vehicle_model), flush=True)
++        ego_vehicle = CarlaDataProvider.request_new_actor(ego_vehicle_model,
+                                                           elevate_transform,
+                                                           rolename='hero')
+         if not ego_vehicle:
+diff --git a/Bench2Drive/scenario_runner/srunner/scenarios/route_scenario.py b/Bench2Drive/scenario_runner/srunner/scenarios/route_scenario.py
+index 9835f11..add952b 100644
+--- a/Bench2Drive/scenario_runner/srunner/scenarios/route_scenario.py
++++ b/Bench2Drive/scenario_runner/srunner/scenarios/route_scenario.py
+@@ -122,7 +122,8 @@ class RouteScenario(BasicScenario):
+         elevate_transform = self.route[0][0]
+         elevate_transform.location.z += 0.5
+ 
+-        ego_vehicle = CarlaDataProvider.request_new_actor('vehicle.lincoln.mkz_2017',
++        ego_vehicle_model = os.environ.get('EGO_VEHICLE_MODEL', 'vehicle.lincoln.mkz_2017')
++        ego_vehicle = CarlaDataProvider.request_new_actor(ego_vehicle_model,
+                                                           elevate_transform,
+                                                           rolename='hero')
+ 
+diff --git a/leaderboard/leaderboard/leaderboard_evaluator.py b/leaderboard/leaderboard/leaderboard_evaluator.py
+index e82f446..9cd3a77 100644
+--- a/leaderboard/leaderboard/leaderboard_evaluator.py
++++ b/leaderboard/leaderboard/leaderboard_evaluator.py
+@@ -214,7 +214,14 @@ class LeaderboardEvaluator(object):
+         settings = self.world.get_settings()
+         settings.tile_stream_distance = 650
+         settings.actor_active_distance = 650
+-        self.world.apply_settings(settings)
++        # On the GIST A100/driver-575 host, CARLA 0.9.15's Python client
++        # segfaults when large-map streaming settings are re-applied to the
++        # optimized Town01--Town06 packages.  These are small maps, so the
++        # settings are unnecessary.  Keep the official behavior everywhere
++        # else and scope the workaround to the Longest6 recovery environment.
++        opt_map_workaround = os.environ.get("GIST_LONGEST6_OPT_MAP_WORKAROUND") == "1"
++        if not (opt_map_workaround and town.endswith("_Opt")):
++            self.world.apply_settings(settings)
+ 
+         self.world.reset_all_traffic_lights()
+         CarlaDataProvider.set_client(self.client)
+diff --git a/leaderboard/leaderboard/scenarios/route_scenario.py b/leaderboard/leaderboard/scenarios/route_scenario.py
+index c5e7517..8d93280 100644
+--- a/leaderboard/leaderboard/scenarios/route_scenario.py
++++ b/leaderboard/leaderboard/scenarios/route_scenario.py
+@@ -146,7 +146,9 @@ class RouteScenario(BasicScenario):
+         elevate_transform = self.route[0][0]
+         elevate_transform.location.z += 0.5
+ 
+-        ego_vehicle = CarlaDataProvider.request_new_actor('vehicle.lincoln.mkz_2020',
++        ego_vehicle_model = os.environ.get('EGO_VEHICLE_MODEL', 'vehicle.lincoln.mkz_2020')
++        print("RouteScenario ego_vehicle_model={}".format(ego_vehicle_model), flush=True)
++        ego_vehicle = CarlaDataProvider.request_new_actor(ego_vehicle_model,
+                                                           elevate_transform,
+                                                           rolename='hero')
+         if not ego_vehicle:
+diff --git a/leaderboard_autopilot/leaderboard/leaderboard_evaluator_local.py b/leaderboard_autopilot/leaderboard/leaderboard_evaluator_local.py
+index 52a0d61..081de99 100644
+--- a/leaderboard_autopilot/leaderboard/leaderboard_evaluator_local.py
++++ b/leaderboard_autopilot/leaderboard/leaderboard_evaluator_local.py
+@@ -22,7 +22,10 @@ import sys
+ import signal
+ import socket
+ import numpy as np
+-import torch
++try:
++    import torch
++except ImportError:
++    torch = None
+ 
+ from srunner.scenariomanager.carla_data_provider import *
+ from srunner.scenariomanager.timer import GameTime
+@@ -242,7 +245,8 @@ class LeaderboardEvaluator(object):
+         self.traffic_manager.set_random_device_seed(args.traffic_manager_seed)
+         np.random.seed(args.traffic_manager_seed)
+         random.seed(args.traffic_manager_seed)
+-        torch.manual_seed(args.traffic_manager_seed)
++        if torch is not None:
++            torch.manual_seed(args.traffic_manager_seed)
+ 
+         # Wait for the world to be ready
+         self.world.tick()
+diff --git a/leaderboard_autopilot/leaderboard/scenarios/route_scenario.py b/leaderboard_autopilot/leaderboard/scenarios/route_scenario.py
+index c5e7517..4af7224 100644
+--- a/leaderboard_autopilot/leaderboard/scenarios/route_scenario.py
++++ b/leaderboard_autopilot/leaderboard/scenarios/route_scenario.py
+@@ -146,7 +146,8 @@ class RouteScenario(BasicScenario):
+         elevate_transform = self.route[0][0]
+         elevate_transform.location.z += 0.5
+ 
+-        ego_vehicle = CarlaDataProvider.request_new_actor('vehicle.lincoln.mkz_2020',
++        ego_vehicle_model = os.environ.get('EGO_VEHICLE_MODEL', 'vehicle.lincoln.mkz_2020')
++        ego_vehicle = CarlaDataProvider.request_new_actor(ego_vehicle_model,
+                                                           elevate_transform,
+                                                           rolename='hero')
+         if not ego_vehicle:
+diff --git a/scenario_runner/srunner/scenarios/route_scenario.py b/scenario_runner/srunner/scenarios/route_scenario.py
+index 9835f11..add952b 100644
+--- a/scenario_runner/srunner/scenarios/route_scenario.py
++++ b/scenario_runner/srunner/scenarios/route_scenario.py
+@@ -122,7 +122,8 @@ class RouteScenario(BasicScenario):
+         elevate_transform = self.route[0][0]
+         elevate_transform.location.z += 0.5
+ 
+-        ego_vehicle = CarlaDataProvider.request_new_actor('vehicle.lincoln.mkz_2017',
++        ego_vehicle_model = os.environ.get('EGO_VEHICLE_MODEL', 'vehicle.lincoln.mkz_2017')
++        ego_vehicle = CarlaDataProvider.request_new_actor(ego_vehicle_model,
+                                                           elevate_transform,
+                                                           rolename='hero')
+ 
+diff --git a/scenario_runner_autopilot/srunner/scenarios/route_scenario.py b/scenario_runner_autopilot/srunner/scenarios/route_scenario.py
+index e8965ab..8b050a1 100644
+--- a/scenario_runner_autopilot/srunner/scenarios/route_scenario.py
++++ b/scenario_runner_autopilot/srunner/scenarios/route_scenario.py
+@@ -122,7 +122,8 @@ class RouteScenario(BasicScenario):
+         elevate_transform = self.route[0][0]
+         elevate_transform.location.z += 0.5
+ 
+-        ego_vehicle = CarlaDataProvider.request_new_actor('vehicle.lincoln.mkz_2017',
++        ego_vehicle_model = os.environ.get('EGO_VEHICLE_MODEL', 'vehicle.lincoln.mkz_2017')
++        ego_vehicle = CarlaDataProvider.request_new_actor(ego_vehicle_model,
+                                                           elevate_transform,
+                                                           rolename='hero')
+ 
+diff --git a/team_code/aim.py b/team_code/aim.py
+index 9c2c8da..00077d5 100644
+--- a/team_code/aim.py
++++ b/team_code/aim.py
+@@ -16,7 +16,7 @@ class AIMBackbone(nn.Module):
+     super().__init__()
+     self.config = config
+ 
+-    self.image_encoder = timm.create_model(config.image_architecture, pretrained=True, features_only=True)
++    self.image_encoder = timm.create_model(config.image_architecture, pretrained=False, features_only=True)
+ 
+     self.global_pool_img = nn.AdaptiveAvgPool2d(output_size=1)
+     start_index = 0
+diff --git a/team_code/bev_encoder.py b/team_code/bev_encoder.py
+index f690aad..a8f26ef 100644
+--- a/team_code/bev_encoder.py
++++ b/team_code/bev_encoder.py
+@@ -21,7 +21,7 @@ class BevEncoder(nn.Module):
+     super().__init__()
+     self.config = config
+ 
+-    self.image_encoder = timm.create_model(config.image_architecture, pretrained=True, features_only=True)
++    self.image_encoder = timm.create_model(config.image_architecture, pretrained=False, features_only=True)
+ 
+     img_start_index = 0
+     # Some networks have a stem layer
+diff --git a/team_code/data_agent.py b/team_code/data_agent.py
+index 2d14553..753982c 100644
+--- a/team_code/data_agent.py
++++ b/team_code/data_agent.py
+@@ -5,7 +5,22 @@ Child of the autopilot that additionally runs data collection and storage.
+ import cv2
+ import carla
+ import random
+-import torch
++try:
++  import torch
++except ImportError:
++  class _TorchCompat:
++    @staticmethod
++    def inference_mode():
++      def decorator(func):
++        return func
++      return decorator
++
++    class cuda:
++      @staticmethod
++      def empty_cache():
++        return None
++
++  torch = _TorchCompat()
+ import numpy as np
+ import json
+ import os
+diff --git a/team_code/sensor_agent.py b/team_code/sensor_agent.py
+index 2dfb393..f5705db 100644
+--- a/team_code/sensor_agent.py
++++ b/team_code/sensor_agent.py
+@@ -576,8 +576,29 @@ class SensorAgent(autonomous_agent.AutonomousAgent):
+ 
+     # calculate target speed scalar from model predictions
+     if self.config.use_controller_input_prediction:
+-      pred_target_speed_ensemble = torch.stack(pred_target_speeds,
+-                                               dim=0).mean(dim=0)  # average across ensemble models' prediction
++      # Preserve the individual member predictions for optional uncertainty-
++      # aware policy adapters.  The released ensemble result below remains
++      # exactly the arithmetic mean, so agents that do not use these
++      # attributes are unaffected.
++      self._ensemble_member_speed_probabilities = torch.stack(
++          pred_target_speeds, dim=0)
++      self._ensemble_member_checkpoints = torch.stack(pred_checkpoints, dim=0)
++      pred_target_speed_ensemble = self._ensemble_member_speed_probabilities.mean(
++          dim=0)  # average across ensemble models' prediction
++      pred_checkpoints_ensemble = self._ensemble_member_checkpoints.mean(dim=0)
++
++      # Optional policy-level adapter hook.  The released TFv5 policy averages
++      # the three members before converting route and target-speed outputs to
++      # PID controls.  Keeping the hook here makes a single post-ensemble
++      # adapter operate on exactly those controller inputs.
++      adapt_ensemble = getattr(self, '_adapt_ensemble_controller_inputs', None)
++      if adapt_ensemble is not None:
++        pred_checkpoints_ensemble, pred_target_speed_ensemble = adapt_ensemble(
++            pred_checkpoints_ensemble,
++            pred_target_speed_ensemble,
++            gt_velocity,
++            tick_data['target_point'],
++            tick_data['command'])
+ 
+       if self.uncertainty_weight:
+         uncertainty = pred_target_speed_ensemble.detach().cpu().numpy()
+@@ -616,7 +637,7 @@ class SensorAgent(autonomous_agent.AutonomousAgent):
+           wp_selected=wp_selected)
+ 
+     if self.config.inference_direct_controller and self.config.use_controller_input_prediction:
+-      pred_checkpoints = torch.stack(pred_checkpoints, dim=0).mean(dim=0).detach().cpu().numpy()
++      pred_checkpoints = pred_checkpoints_ensemble.detach().cpu().numpy()
+       steer, throttle, brake = self.nets[0].control_pid_direct(pred_checkpoints, pred_target_speed_scalar, gt_velocity)
+     elif self.config.use_wp_gru and not self.config.inference_direct_controller:
+       steer, throttle, brake = self.nets[0].control_pid(self.pred_wp,
+diff --git a/team_code/train.py b/team_code/train.py
+index 6c418bd..03181f9 100644
+--- a/team_code/train.py
++++ b/team_code/train.py
+@@ -654,7 +654,7 @@ def main():
+   else:
+     milestones = [args.schedule_reduce_epoch_01, args.schedule_reduce_epoch_02]
+     scheduler = torch.optim.lr_scheduler.MultiStepLR(optimizer, milestones, gamma=config.multi_step_lr_decay)
+-  scaler = torch.amp.GradScaler(device, enabled=bool(config.use_amp))
++  scaler = torch.cuda.amp.GradScaler(enabled=bool(config.use_amp))
+   if not args.load_file is None and not config.freeze_backbone:
+     if args.continue_epoch:
+       scheduler.load_state_dict(torch.load(args.load_file.replace('model_', 'scheduler_'), map_location=device))
+diff --git a/team_code/transfuser.py b/team_code/transfuser.py
+index 81ec201..24dfcbe 100644
+--- a/team_code/transfuser.py
++++ b/team_code/transfuser.py
+@@ -13,6 +13,27 @@ from video_resnet import VideoResNet
+ import copy
+ 
+ 
++def _scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False):
++  if hasattr(F, 'scaled_dot_product_attention'):
++    return F.scaled_dot_product_attention(q,
++                                          k,
++                                          v,
++                                          attn_mask=attn_mask,
++                                          dropout_p=dropout_p,
++                                          is_causal=is_causal)
++
++  scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(k.size(-1))
++  if is_causal:
++    causal_mask = torch.ones(scores.size(-2), scores.size(-1), device=scores.device, dtype=torch.bool).tril()
++    scores = scores.masked_fill(~causal_mask, float('-inf'))
++  if attn_mask is not None:
++    scores = scores + attn_mask
++  attn = F.softmax(scores, dim=-1)
++  if dropout_p > 0.0:
++    attn = F.dropout(attn, p=dropout_p, training=True)
++  return torch.matmul(attn, v)
++
++
+ class TransfuserBackbone(nn.Module):
+   """
+     Multi-scale Fusion Transformer for image + LiDAR feature fusion
+@@ -22,7 +43,7 @@ class TransfuserBackbone(nn.Module):
+     super().__init__()
+     self.config = config
+ 
+-    self.image_encoder = timm.create_model(config.image_architecture, pretrained=True, features_only=True)
++    self.image_encoder = timm.create_model(config.image_architecture, pretrained=False, features_only=True)
+ 
+     self.lidar_video = False
+     if config.lidar_architecture in ('video_resnet18', 'video_swin_tiny'):
+@@ -370,12 +391,12 @@ class SelfAttention(nn.Module):
+ 
+     # self-attend: (b, nh, t, hs) x (b, nh, hs, t) -> (b, nh, t, t)
+     # efficient attention using Flash Attention CUDA kernels
+-    y = torch.nn.functional.scaled_dot_product_attention(q,
+-                                                         k,
+-                                                         v,
+-                                                         attn_mask=None,
+-                                                         dropout_p=self.dropout if self.training else 0,
+-                                                         is_causal=False)
++    y = _scaled_dot_product_attention(q,
++                                      k,
++                                      v,
++                                      attn_mask=None,
++                                      dropout_p=self.dropout if self.training else 0,
++                                      is_causal=False)
+ 
+     y = y.transpose(1, 2).contiguous().view(b, t, c)  # re-assemble all head outputs side by side
+ 
+@@ -440,12 +461,12 @@ class MultiheadAttentionWithAttention(nn.Module):
+ 
+     # causal self-attention; Self-attend: (B, nh, T, hs) x (B, nh, hs, T) -> (B, nh, T, T)
+     # efficient attention using Flash Attention CUDA kernels
+-    y = torch.nn.functional.scaled_dot_product_attention(q,
+-                                                         k,
+-                                                         v,
+-                                                         attn_mask=None,
+-                                                         dropout_p=self.dropout if self.training else 0,
+-                                                         is_causal=False)
++    y = _scaled_dot_product_attention(q,
++                                      k,
++                                      v,
++                                      attn_mask=None,
++                                      dropout_p=self.dropout if self.training else 0,
++                                      is_causal=False)
+ 
+     y = y.transpose(1, 2).contiguous().view(b, t, c)  # re-assemble all head outputs side by side
+ 
+diff --git a/team_code/transfuser_utils.py b/team_code/transfuser_utils.py
+index 3f0612d..030dfba 100644
+--- a/team_code/transfuser_utils.py
++++ b/team_code/transfuser_utils.py
+@@ -6,9 +6,26 @@ atomic_criteria.py
+ import math
+ import carla
+ import numpy as np
+-import torch
+-import torch.nn.functional as F
+-from torch import nn
++try:
++  import torch
++  import torch.nn.functional as F
++  from torch import nn
++except ImportError:
++  torch = None
++
++  class _TorchMissingFunctional:
++    def __getattr__(self, name):
++      raise ImportError("torch is required for transfuser_utils.%s" % name)
++
++  class _TorchMissingNN:
++    class Module:
++      pass
++
++    def __getattr__(self, name):
++      raise ImportError("torch is required for transfuser_utils.nn.%s" % name)
++
++  F = _TorchMissingFunctional()
++  nn = _TorchMissingNN()
+ import cv2
+ from collections import deque
+ from shapely.geometry import Polygon, Point
+diff --git a/team_code/video_swin_transformer.py b/team_code/video_swin_transformer.py
+index a3e0d6d..23c3a5a 100644
+--- a/team_code/video_swin_transformer.py
++++ b/team_code/video_swin_transformer.py
+@@ -8,7 +8,10 @@ import torch.nn.functional as F
+ from torch import nn
+ from torch.utils import checkpoint
+ import numpy as np
+-from timm.layers import DropPath, trunc_normal_
++try:
++  from timm.layers import DropPath, trunc_normal_
++except ModuleNotFoundError:
++  from timm.models.layers import DropPath, trunc_normal_
+ import transfuser_utils as t_u
+ 
+ from functools import reduce, lru_cache
