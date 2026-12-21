@@ -1,5 +1,17 @@
 # Teach2Drive Adapter
 
+## GIST server snapshot
+
+The GIST server research work through **2026-12-21** is preserved on dedicated
+GitHub branches. The snapshot index, commit hashes, validation performed, and
+recovery instructions are documented in
+[`GIST_SERVER_SNAPSHOT_20261221.md`](GIST_SERVER_SNAPSHOT_20261221.md).
+
+The snapshots contain research source code, experiment configurations,
+documentation, tests, and launch/monitoring scripts. Generated datasets,
+checkpoints, caches, logs, bytecode, transfer scratch files, and timestamped
+backup copies are intentionally excluded from Git.
+
 ## Current experiment handoff
 
 The latest vehicle-adaptation status, successful and failed experiments, the
