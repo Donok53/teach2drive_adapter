@@ -114,9 +114,116 @@ def _profile_front_triplet_shifted() -> SensorProfile:
     )
 
 
+def _profile_front_camera_shifted() -> SensorProfile:
+    """Camera-B pose with the canonical TF++ LiDAR kept unchanged.
+
+    This profile isolates camera calibration from LiDAR and vehicle changes.
+    """
+    return SensorProfile(
+        name="front_camera_shifted",
+        description="Single Camera-B view paired with the canonical TF++ roof LiDAR.",
+        cameras={
+            "front": CameraRigSpec(
+                pose=Pose6D(x=1.25, y=0.0, z=1.95, roll=0.0, pitch=0.0, yaw=0.0),
+            ),
+        },
+        lidar=LidarRigSpec(
+            pose=Pose6D(x=0.0, y=0.0, z=2.5, roll=0.0, pitch=0.0, yaw=-90.0),
+        ),
+    )
+
+
+def _profile_tfpp_calibration_multiview_v1() -> SensorProfile:
+    """Canonical TF++ LiDAR with simultaneous cameras spanning useful SE(3) offsets.
+
+    ``front`` is the released TF++ camera and is the canonical teacher view.  All
+    other cameras observe the exact same CARLA tick and ego motion, so they can
+    be trained against ``front`` without vehicle, route, or timing confounds.
+    """
+    return SensorProfile(
+        name="tfpp_calibration_multiview_v1",
+        description=(
+            "Canonical TF++ front camera plus seven synchronized translated/rotated "
+            "front views, all sharing the canonical TF++ roof LiDAR."
+        ),
+        cameras={
+            "front": CameraRigSpec(
+                pose=Pose6D(x=-1.5, y=0.0, z=2.0, roll=0.0, pitch=0.0, yaw=0.0),
+            ),
+            "shift_mid": CameraRigSpec(
+                pose=Pose6D(x=0.0, y=0.0, z=1.95, roll=0.0, pitch=0.0, yaw=0.0),
+            ),
+            "shift_target": CameraRigSpec(
+                pose=Pose6D(x=1.25, y=0.0, z=1.95, roll=0.0, pitch=0.0, yaw=0.0),
+            ),
+            "shift_low": CameraRigSpec(
+                pose=Pose6D(x=0.0, y=0.0, z=1.55, roll=0.0, pitch=0.0, yaw=0.0),
+            ),
+            "shift_high": CameraRigSpec(
+                pose=Pose6D(x=0.0, y=0.0, z=2.35, roll=0.0, pitch=0.0, yaw=0.0),
+            ),
+            "shift_pitch_down": CameraRigSpec(
+                pose=Pose6D(x=0.0, y=0.0, z=1.95, roll=0.0, pitch=-8.0, yaw=0.0),
+            ),
+            "shift_yaw_left": CameraRigSpec(
+                pose=Pose6D(x=0.0, y=0.0, z=1.95, roll=0.0, pitch=0.0, yaw=-10.0),
+            ),
+            "shift_yaw_right": CameraRigSpec(
+                pose=Pose6D(x=0.0, y=0.0, z=1.95, roll=0.0, pitch=0.0, yaw=10.0),
+            ),
+        },
+        lidar=LidarRigSpec(
+            pose=Pose6D(x=0.0, y=0.0, z=2.5, roll=0.0, pitch=0.0, yaw=-90.0),
+        ),
+    )
+
+
+def _profile_tfpp_calibration_pair(name: str, shifted_pose: Pose6D) -> SensorProfile:
+    """One canonical/shifted camera pair sharing a single canonical LiDAR."""
+    return SensorProfile(
+        name=name,
+        description=(
+            "Synchronized canonical TF++ front camera and one held-out SE(3) view, "
+            "sharing the canonical TF++ roof LiDAR."
+        ),
+        cameras={
+            "front": CameraRigSpec(
+                pose=Pose6D(x=-1.5, y=0.0, z=2.0, roll=0.0, pitch=0.0, yaw=0.0),
+            ),
+            "shifted": CameraRigSpec(pose=shifted_pose),
+        },
+        lidar=LidarRigSpec(
+            pose=Pose6D(x=0.0, y=0.0, z=2.5, roll=0.0, pitch=0.0, yaw=-90.0),
+        ),
+    )
+
+
 SENSOR_PROFILES = {
     "tfpp_ego": _profile_tfpp_ego,
     "front_triplet_shifted": _profile_front_triplet_shifted,
+    "front_camera_shifted": _profile_front_camera_shifted,
+    "tfpp_calibration_multiview_v1": _profile_tfpp_calibration_multiview_v1,
+    "tfpp_calib_pair_mid": lambda: _profile_tfpp_calibration_pair(
+        "tfpp_calib_pair_mid", Pose6D(x=0.0, y=0.0, z=1.95)
+    ),
+    "tfpp_calib_pair_target": lambda: _profile_tfpp_calibration_pair(
+        "tfpp_calib_pair_target", Pose6D(x=1.25, y=0.0, z=1.95)
+    ),
+    "tfpp_calib_pair_low": lambda: _profile_tfpp_calibration_pair(
+        "tfpp_calib_pair_low", Pose6D(x=0.0, y=0.0, z=1.55)
+    ),
+    "tfpp_calib_pair_high": lambda: _profile_tfpp_calibration_pair(
+        "tfpp_calib_pair_high", Pose6D(x=0.0, y=0.0, z=2.35)
+    ),
+    "tfpp_calib_pair_pitch_down": lambda: _profile_tfpp_calibration_pair(
+        "tfpp_calib_pair_pitch_down", Pose6D(x=0.0, y=0.0, z=1.95, pitch=-8.0)
+    ),
+    "tfpp_calib_pair_yaw_left": lambda: _profile_tfpp_calibration_pair(
+        "tfpp_calib_pair_yaw_left", Pose6D(x=0.0, y=0.0, z=1.95, yaw=-10.0)
+    ),
+    "tfpp_calib_pair_yaw_right": lambda: _profile_tfpp_calibration_pair(
+        "tfpp_calib_pair_yaw_right", Pose6D(x=0.0, y=0.0, z=1.95, yaw=10.0)
+    ),
 }
 
 
@@ -596,21 +703,21 @@ def _destroy_actors(client, actors: Iterable) -> None:
     actors = [actor for actor in actors if actor is not None]
     if not actors:
         return
+    actor_ids = []
     for actor in reversed(actors):
         try:
-            if hasattr(actor, "is_alive") and not actor.is_alive:
-                continue
-            if hasattr(actor, "stop"):
-                actor.stop()
-        except RuntimeError:
-            pass
-    for actor in reversed(actors):
-        try:
-            if hasattr(actor, "is_alive") and not actor.is_alive:
-                continue
-            actor.destroy()
-        except RuntimeError:
-            pass
+            actor_ids.append(int(actor.id))
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            continue
+    if not actor_ids:
+        return
+    try:
+        import carla
+
+        client.apply_batch([carla.command.DestroyActor(actor_id) for actor_id in actor_ids])
+    except (AttributeError, RuntimeError):
+        # A removed actor must not turn a successfully written episode into a failure.
+        pass
 
 
 def _spawn_background_traffic(carla, client, world, traffic_manager, count: int, seed: int) -> List:
