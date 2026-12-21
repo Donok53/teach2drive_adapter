@@ -1,0 +1,7 @@
+{
+  "warmup_ticks": 12,
+  "maximum_applied_throttle_delta": 0.04,
+  "maximum_ensemble_std": 0.015,
+  "minimum_objective_improvement": 0.002,
+  "maximum_ood_fraction": 0.15
+}

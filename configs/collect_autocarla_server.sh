@@ -41,14 +41,19 @@ export CARLA_RUN_AS_GID=${CARLA_RUN_AS_GID:-$CARLA_RUN_AS_UID}
 export CARLA_RUN_AS_GROUPS=${CARLA_RUN_AS_GROUPS:-44,109}
 export CARLA_RUNTIME_HOME=${CARLA_RUNTIME_HOME:-"/tmp/carla-home-${CARLA_RUN_AS_UID:-$USER}"}
 export COLLECT_CONFIG=${COLLECT_CONFIG:-configs/collect_tesla_front_triplet_target_3h.sh}
+export CARLA_PYTHONPATH_OVERRIDE=${CARLA_PYTHONPATH_OVERRIDE:-}
 export PATH="$HOME/.local/bin:$PATH"
 
-for carla_egg in "$CARLA_ROOT"/PythonAPI/carla/dist/carla-*-py3*.egg "$CARLA_ROOT"/PythonAPI/carla/dist/carla-*.egg; do
-  if [[ -f "$carla_egg" ]]; then
-    export PYTHONPATH="$carla_egg:$CARLA_ROOT/PythonAPI/carla:${PYTHONPATH:-}"
-    break
-  fi
-done
+if [[ -n "$CARLA_PYTHONPATH_OVERRIDE" ]]; then
+  export PYTHONPATH="$CARLA_PYTHONPATH_OVERRIDE:${PYTHONPATH:-}"
+else
+  for carla_egg in "$CARLA_ROOT"/PythonAPI/carla/dist/carla-*-py3*.egg "$CARLA_ROOT"/PythonAPI/carla/dist/carla-*.egg; do
+    if [[ -f "$carla_egg" ]]; then
+      export PYTHONPATH="$carla_egg:$CARLA_ROOT/PythonAPI/carla:${PYTHONPATH:-}"
+      break
+    fi
+  done
+fi
 
 mkdir -p "$(dirname "$CARLA_LOG")" "$PYTHON_EGG_CACHE" "$XDG_RUNTIME_DIR" "$HOME/.local/bin"
 chmod 700 "$PYTHON_EGG_CACHE" 2>/dev/null || true

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import re
@@ -11,7 +12,7 @@ from typing import Dict
 import numpy as np
 import torch
 from torch import nn
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 
 from .cache_transfuserpp_feature_fusion_features import (
     ALL_FEATURE_NAMES,
@@ -68,6 +69,43 @@ def _split_patterns(raw: str) -> list[str]:
 
 def _matches_any(name: str, patterns: list[str]) -> bool:
     return bool(patterns) and any(re.search(pattern, name) for pattern in patterns)
+
+
+def _cap_samples_per_episode(index_path: str, indices: np.ndarray, cap: int) -> np.ndarray:
+    """Uniformly cap long episodes without discarding their end-state behavior."""
+    cap = int(cap)
+    indices = np.asarray(indices, dtype=np.int64)
+    if cap <= 0 or len(indices) == 0:
+        return indices
+    arrays = np.load(Path(index_path).expanduser(), allow_pickle=True)
+    sample_episode = arrays["sample_episode_indices"].astype(np.int64)
+    selected: list[np.ndarray] = []
+    selected_episode = sample_episode[indices]
+    for episode in np.unique(selected_episode):
+        episode_indices = indices[selected_episode == episode]
+        if len(episode_indices) > cap:
+            positions = np.linspace(0, len(episode_indices) - 1, cap).round().astype(np.int64)
+            episode_indices = episode_indices[positions]
+        selected.append(episode_indices)
+    return np.sort(np.concatenate(selected)).astype(np.int64)
+
+
+def _vehicle_hazard_sample_weights(
+    dataset: Teach2DriveIndexDataset,
+    hazard_weight: float,
+) -> tuple[torch.Tensor, int]:
+    """Build deterministic sampler weights from the tokenized hazard metadata."""
+
+    weight = float(hazard_weight)
+    weights = torch.ones(len(dataset), dtype=torch.double)
+    hazard_count = 0
+    if weight <= 1.0:
+        return weights, hazard_count
+    for item, sample_idx in enumerate(dataset.indices):
+        if bool(dataset.vehicle_hazard_lead[int(sample_idx), 0]):
+            weights[item] = weight
+            hazard_count += 1
+    return weights, hazard_count
 
 
 def _unfreeze_matching_tfpp_parameters(net: nn.Module, include: str, exclude: str) -> list[str]:
@@ -308,6 +346,7 @@ class _BackboneTaskPatch:
         # x=-1.5 view) into teacher_feats; the student pass then uses those as the
         # `_record` reference instead of its own un-adapted features.
         self.teacher_feats: dict[int, torch.Tensor] = {}
+        self.last_stage_images: dict[int, torch.Tensor] = {}
         self._capture_teacher = False
         self._install()
 
@@ -315,6 +354,7 @@ class _BackboneTaskPatch:
         self.records.clear()
         self.xmodal_records.clear()
         self.last_fused = None
+        self.last_stage_images.clear()
         # NOTE: do NOT clear teacher_feats here. clear() is called between the
         # prior pass and the student pass (see forward), and the student pass needs
         # the teacher features captured earlier. teacher_feats is (re)initialized at
@@ -375,6 +415,9 @@ class _BackboneTaskPatch:
             if patch.stage_adapter_layers is not None and idx not in patch.stage_adapter_layers:
                 return patch.original_fuse_features(image_features, lidar_features, layer_idx)
             if patch.stage_adapter_modalities == "none":
+                # A stage-2 canonical teacher bypasses adapters, but still needs
+                # to expose its raw camera token maps as distillation targets.
+                patch.last_stage_images[idx] = backbone.avgpool_img(image_features)
                 return patch.original_fuse_features(image_features, lidar_features, layer_idx)
 
             image_embd_layer = backbone.avgpool_img(image_features)
@@ -394,7 +437,7 @@ class _BackboneTaskPatch:
                 )
 
             adapted_image, adapted_lidar = patch.adapter.adapt_layer(idx, image_embd_layer.float(), lidar_embd_layer.float())
-            if patch.stage_adapter_modalities in {"all", "camera"}:
+            if patch.stage_adapter_modalities in {"all", "camera", "camera_keep_lidar"}:
                 # v4: distill toward the teacher (x=-1.5 reprojected view) feature when
                 # available; otherwise fall back to the original self-reference (drift reg).
                 cam_ref = patch.teacher_feats.get(idx, image_embd_layer)
@@ -404,7 +447,10 @@ class _BackboneTaskPatch:
             if patch.stage_adapter_modalities in {"all", "lidar"}:
                 patch._record(adapted_lidar, lidar_embd_layer)
             else:
+                # camera_keep_lidar means exactly that: never pass the adapter's
+                # (possibly random) LiDAR output into TF++.
                 adapted_lidar = lidar_embd_layer.float()
+            patch.last_stage_images[idx] = adapted_image
             adapted_image = adapted_image.to(dtype=image_embd_layer.dtype)
             adapted_lidar = adapted_lidar.to(dtype=lidar_embd_layer.dtype)
             if patch.stage_blend < 1.0:
@@ -501,6 +547,7 @@ class GatedOutputResidualHead(nn.Module):
         speed_logit_scale: float,
         gate_bias: float = -2.0,
         dropout: float = 0.0,
+        checkpoint_lateral_only: bool = False,
     ) -> None:
         super().__init__()
         self.fused_channels = int(fused_channels)
@@ -508,6 +555,7 @@ class GatedOutputResidualHead(nn.Module):
         self.speed_classes = int(speed_classes)
         self.checkpoint_scale = float(checkpoint_scale)
         self.speed_logit_scale = float(speed_logit_scale)
+        self.checkpoint_lateral_only = bool(checkpoint_lateral_only)
         input_dim = self.fused_channels + self.checkpoint_dim + self.speed_classes
         hidden = int(hidden_dim) if int(hidden_dim) > 0 else max(128, input_dim // 2)
         self.trunk = nn.Sequential(
@@ -570,6 +618,10 @@ class GatedOutputResidualHead(nn.Module):
         hidden = self.trunk(torch.cat([pooled, checkpoint_flat, speed_logits], dim=1))
         gates = torch.sigmoid(self.gate(hidden))
         checkpoint_delta = torch.tanh(self.checkpoint_delta(hidden)) * float(self.checkpoint_scale) * gates[:, :1]
+        if self.checkpoint_lateral_only:
+            lateral_mask = torch.zeros_like(checkpoint_delta)
+            lateral_mask[:, 1::2] = 1.0
+            checkpoint_delta = checkpoint_delta * lateral_mask
         speed_delta = torch.tanh(self.speed_delta(hidden)) * float(self.speed_logit_scale) * gates[:, 1:2]
 
         adapted_checkpoint = None
@@ -586,8 +638,194 @@ class GatedOutputResidualHead(nn.Module):
             "output_residual_speed_gate": gates[:, 1].mean(),
             "output_residual_checkpoint_norm": checkpoint_delta.abs().mean(),
             "output_residual_speed_norm": speed_delta.abs().mean(),
+            "_output_residual_checkpoint_gate_per_sample": gates[:, 0],
+            "_output_residual_checkpoint_norm_per_sample": checkpoint_delta.abs().mean(dim=1),
+            "_output_residual_speed_gate_per_sample": gates[:, 1],
+            "_output_residual_speed_norm_per_sample": speed_delta.abs().mean(dim=1),
         }
         return adapted_checkpoint, adapted_speed, stats
+
+
+def aggregate_target_speed_logits(pred_target_speeds: list[torch.Tensor]) -> torch.Tensor:
+    """Return log probabilities for the exact TF++ ensemble aggregation.
+
+    SensorAgent averages each member's softmax distribution, not its raw logits.
+    Using log(mean(softmax(.))) lets the existing bounded logit-residual head
+    operate after that aggregation while preserving the base distribution at
+    zero residual.
+    """
+
+    if not pred_target_speeds:
+        raise ValueError("at least one target-speed tensor is required")
+    probabilities = torch.stack(
+        [nn.functional.softmax(logits.float(), dim=1) for logits in pred_target_speeds],
+        dim=0,
+    ).mean(dim=0)
+    return torch.log(probabilities.clamp_min(1e-8))
+
+
+def tfpp_runtime_target_speed(
+    logits: torch.Tensor,
+    target_speeds: torch.Tensor,
+    brake_probability_threshold: float = 0.9,
+) -> torch.Tensor:
+    """Reproduce SensorAgent's deployed uncertainty-weighted speed decision."""
+
+    probabilities = nn.functional.softmax(logits.float(), dim=1)
+    values = target_speeds.to(device=probabilities.device, dtype=probabilities.dtype).reshape(1, -1)
+    if int(probabilities.shape[1]) != int(values.shape[1]):
+        raise ValueError(
+            "target-speed class count differs from runtime values: "
+            f"logits={probabilities.shape[1]} values={values.shape[1]}"
+        )
+    weighted_speed = torch.sum(probabilities * values, dim=1)
+    return torch.where(
+        probabilities[:, 0] > float(brake_probability_threshold),
+        torch.zeros_like(weighted_speed),
+        weighted_speed,
+    )
+
+
+def tfpp_vehicle_hazard_lead_target(
+    target_distribution: torch.Tensor,
+    vehicle_hazard_lead_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Use the TF++ brake class for current or imminent vehicle hazards."""
+
+    target = target_distribution.float()
+    mask = vehicle_hazard_lead_mask.to(device=target.device).reshape(-1).bool()
+    if int(mask.shape[0]) != int(target.shape[0]):
+        raise ValueError(
+            "vehicle hazard lead mask batch differs from target distribution: "
+            f"mask={mask.shape[0]} target={target.shape[0]}"
+        )
+    result = target.clone()
+    if bool(mask.any()):
+        result[mask] = 0.0
+        result[mask, 0] = 1.0
+    return result
+
+
+def tfpp_speed_correction_mask(
+    prior_logits: torch.Tensor,
+    target_distribution: torch.Tensor,
+    target_speeds: torch.Tensor,
+    *,
+    mode: str,
+    support_threshold: float = 0.05,
+    runtime_scalar_threshold_mps: float = 1.5,
+    runtime_scalar_max_prior_mps: float = 2.0,
+    brake_probability_threshold: float = 0.9,
+    hazard_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Select sparse correction frames using the same decision used at runtime.
+
+    The legacy ``support`` mode is retained for checkpoint compatibility. The
+    ``runtime_scalar`` mode compares the deployed probability-weighted TF++
+    speed against the effective PDM two-hot target, including the released
+    hard-brake probability threshold.
+    """
+
+    target_distribution = target_distribution.float()
+    target_distribution = target_distribution / target_distribution.sum(
+        dim=1, keepdim=True
+    ).clamp_min(1e-6)
+    values = target_speeds.to(
+        device=target_distribution.device, dtype=target_distribution.dtype
+    ).reshape(1, -1)
+    if int(target_distribution.shape[1]) != int(values.shape[1]):
+        raise ValueError(
+            "target distribution class count differs from runtime values: "
+            f"target={target_distribution.shape[1]} values={values.shape[1]}"
+        )
+    target_scalar = torch.sum(target_distribution * values, dim=1)
+    prior_scalar = tfpp_runtime_target_speed(
+        prior_logits,
+        values.reshape(-1),
+        brake_probability_threshold=brake_probability_threshold,
+    )
+
+    if mode == "support":
+        prior_class = torch.argmax(prior_logits, dim=1, keepdim=True)
+        prior_target_support = torch.gather(target_distribution, 1, prior_class).squeeze(1)
+        correction = prior_target_support <= float(support_threshold)
+    elif mode == "runtime_scalar":
+        correction = (
+            torch.abs(prior_scalar - target_scalar)
+            >= float(runtime_scalar_threshold_mps)
+        )
+    elif mode == "runtime_hazard_over":
+        if hazard_mask is None:
+            raise ValueError("runtime_hazard_over requires a hazard mask")
+        hazard = hazard_mask.to(device=prior_scalar.device).reshape(-1).bool()
+        if int(hazard.numel()) != int(prior_scalar.numel()):
+            raise ValueError(
+                "hazard mask batch differs from runtime speed batch: "
+                f"hazard={hazard.numel()} speed={prior_scalar.numel()}"
+            )
+        # Correct only safety-relevant over-speed.  Ordinary cruising-speed
+        # preference differences and under-speed cases stay exactly on the
+        # released TF++ policy.
+        correction = (
+            (prior_scalar - target_scalar)
+            >= float(runtime_scalar_threshold_mps)
+        ) & hazard
+    elif mode in {"runtime_vehicle_hazard_over", "runtime_vehicle_hazard_band"}:
+        if hazard_mask is None:
+            raise ValueError(f"{mode} requires a vehicle-hazard mask")
+        hazard = hazard_mask.to(device=prior_scalar.device).reshape(-1).bool()
+        if int(hazard.numel()) != int(prior_scalar.numel()):
+            raise ValueError(
+                "hazard mask batch differs from runtime speed batch: "
+                f"hazard={hazard.numel()} speed={prior_scalar.numel()}"
+            )
+        correction = (
+            hazard
+            & ((prior_scalar - target_scalar) >= float(runtime_scalar_threshold_mps))
+        )
+        if mode == "runtime_vehicle_hazard_band":
+            # The narrow legacy target protects ParkingExit but misses most
+            # high-speed approaches in the collision routes.  Keep it as an
+            # explicit ablation rather than silently changing old checkpoints.
+            correction = correction & (
+                prior_scalar <= float(runtime_scalar_max_prior_mps)
+            )
+    else:
+        raise ValueError(f"unsupported TF++ speed correction target: {mode}")
+    return correction.to(dtype=torch.float32), prior_scalar, target_scalar
+
+
+def _target_speed_input_dim(net: nn.Module) -> int:
+    """Return the feature width actually consumed by TF++'s speed head."""
+
+    target_speed_network = getattr(net, "target_speed_network", None)
+    if target_speed_network is None:
+        raise ValueError("TF++ network has no target_speed_network")
+    for module in target_speed_network.modules():
+        if isinstance(module, nn.Linear):
+            return int(module.in_features)
+    raise ValueError("TF++ target_speed_network has no Linear input layer")
+
+
+def _capture_target_speed_input(net: nn.Module):
+    """Capture the spatially attended representation fed to the speed MLP."""
+
+    captured: dict[str, torch.Tensor] = {}
+    target_speed_network = getattr(net, "target_speed_network", None)
+    if target_speed_network is None:
+        raise ValueError("TF++ network has no target_speed_network")
+
+    def pre_hook(_module, inputs):
+        if not inputs:
+            raise RuntimeError("target_speed_network received no positional input")
+        captured["target_speed_input"] = inputs[0]
+
+    handle = target_speed_network.register_forward_pre_hook(pre_hook)
+
+    def restore():
+        handle.remove()
+
+    return captured, restore
 
 
 class _TaskAdapterForward(nn.Module):
@@ -618,6 +856,10 @@ class _TaskAdapterForward(nn.Module):
         output_residual_speed_logit_scale: float = 1.5,
         output_residual_gate_bias: float = -2.0,
         output_residual_dropout: float = 0.0,
+        output_residual_checkpoint_lateral_only: bool = False,
+        output_residual_scope: str = "per_model",
+        output_residual_context: str = "fused_mean",
+        ensemble_nets: list[nn.Module] | None = None,
         camera_crop_shift_x_px: float = 0.0,
         camera_crop_shift_y_px: float = 0.0,
         camera_crop_scale: float = 1.0,
@@ -631,6 +873,7 @@ class _TaskAdapterForward(nn.Module):
     ) -> None:
         super().__init__()
         self.net = net
+        self.ensemble_nets = nn.ModuleList(list(ensemble_nets or []))
         self.adapter = adapter
         self.config = config
         self.cameras = list(cameras)
@@ -660,9 +903,19 @@ class _TaskAdapterForward(nn.Module):
         self.control_head = _AuxHead(fused_channels, 3, int(aux_hidden_dim)) if use_control_aux else None
         checkpoint_len = int(getattr(config, "predict_checkpoint_len", 10) or 10)
         speed_classes = len(getattr(config, "target_speeds", [])) or 1
+        self.output_residual_context = str(output_residual_context)
+        if self.output_residual_context not in {"fused_mean", "target_speed_input"}:
+            raise ValueError(f"unsupported output residual context: {self.output_residual_context}")
+        output_context_channels = fused_channels
+        if self.output_residual_context == "target_speed_input":
+            context_dims = [_target_speed_input_dim(member) for member in [self.net, *self.ensemble_nets]]
+            if len(set(context_dims)) != 1:
+                raise ValueError(f"ensemble target-speed input widths differ: {context_dims}")
+            output_context_channels = int(context_dims[0])
+        self.output_residual_context_channels = output_context_channels
         self.output_residual_head = (
             GatedOutputResidualHead(
-                fused_channels=fused_channels,
+                fused_channels=output_context_channels,
                 checkpoint_dim=checkpoint_len * 2,
                 speed_classes=speed_classes,
                 hidden_dim=int(output_residual_hidden_dim),
@@ -670,13 +923,31 @@ class _TaskAdapterForward(nn.Module):
                 speed_logit_scale=float(output_residual_speed_logit_scale),
                 gate_bias=float(output_residual_gate_bias),
                 dropout=float(output_residual_dropout),
+                checkpoint_lateral_only=bool(output_residual_checkpoint_lateral_only),
             )
             if use_output_residual
             else None
         )
+        self.output_residual_scope = str(output_residual_scope)
+        if self.output_residual_scope not in {"per_model", "post_ensemble"}:
+            raise ValueError(f"unsupported output residual scope: {self.output_residual_scope}")
+        self._ensemble_captures: list[dict[str, torch.Tensor]] = []
+        self._ensemble_capture_restores: list = []
+        self._ensemble_speed_contexts: list[dict[str, torch.Tensor]] = []
+        self._ensemble_speed_context_restores: list = []
+        if self.output_residual_scope == "post_ensemble":
+            for ensemble_net in [self.net, *self.ensemble_nets]:
+                captured, restore = _capture_backbone_feature_fusion_features(ensemble_net)
+                self._ensemble_captures.append(captured)
+                self._ensemble_capture_restores.append(restore)
+                speed_context, speed_restore = _capture_target_speed_input(ensemble_net)
+                self._ensemble_speed_contexts.append(speed_context)
+                self._ensemble_speed_context_restores.append(speed_restore)
 
     def set_runtime_mode(self, train: bool) -> None:
         self.net.eval()
+        for ensemble_net in self.ensemble_nets:
+            ensemble_net.eval()
         self.adapter.train(train)
         for head in (self.stop_state_head, self.stop_reason_head, self.control_head, self.output_residual_head):
             if head is not None:
@@ -708,6 +979,14 @@ class _TaskAdapterForward(nn.Module):
         return self._patch
 
     def restore(self) -> None:
+        for restore_capture in self._ensemble_capture_restores:
+            restore_capture()
+        self._ensemble_capture_restores.clear()
+        self._ensemble_captures.clear()
+        for restore_context in self._ensemble_speed_context_restores:
+            restore_context()
+        self._ensemble_speed_context_restores.clear()
+        self._ensemble_speed_contexts.clear()
         if self._patch is not None:
             self._patch.restore()
             self._patch = None
@@ -741,8 +1020,21 @@ class _TaskAdapterForward(nn.Module):
         lidar: torch.Tensor,
         target_dim: int,
         speed_dim: int,
+        command: torch.Tensor | None = None,
+        target_point: torch.Tensor | None = None,
         camera_teacher: torch.Tensor | None = None,
+        external_teacher_feats: dict[int, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+        if self.output_residual_scope == "post_ensemble":
+            return self._forward_post_ensemble(
+                scalar=scalar,
+                camera=camera,
+                lidar=lidar,
+                target_dim=target_dim,
+                speed_dim=speed_dim,
+                command=command,
+                target_point=target_point,
+            )
         patch = self._ensure_patch()
         inputs = prepare_transfuserpp_inputs(
             scalar=scalar,
@@ -762,14 +1054,18 @@ class _TaskAdapterForward(nn.Module):
             lidar_shift_x_m=self.lidar_shift_x_m,
             lidar_shift_y_m=self.lidar_shift_y_m,
             lidar_pixels_per_meter=self.lidar_pixels_per_meter,
+            command_override=command,
+            target_point_override=target_point,
         )
 
         # v4: capture geometric-teacher features from the reprojected x=-1.5 view.
         # Only the camera(rgb) is swapped; lidar/scalar identical -> the fusion
         # layers' image branch encodes the pretrained-rig viewpoint, which becomes
         # the _record distillation target for the student pass below.
-        patch.teacher_feats = {}
-        if camera_teacher is not None:
+        patch.teacher_feats = {
+            int(idx): feature.detach() for idx, feature in (external_teacher_feats or {}).items()
+        }
+        if camera_teacher is not None and external_teacher_feats is None:
             teacher_inputs = prepare_transfuserpp_inputs(
                 scalar=scalar,
                 camera=camera_teacher,
@@ -788,6 +1084,8 @@ class _TaskAdapterForward(nn.Module):
                 lidar_shift_x_m=self.lidar_shift_x_m,
                 lidar_shift_y_m=self.lidar_shift_y_m,
                 lidar_pixels_per_meter=self.lidar_pixels_per_meter,
+                command_override=command,
+                target_point_override=target_point,
             )
             patch.enabled = False
             patch._capture_teacher = True
@@ -822,6 +1120,7 @@ class _TaskAdapterForward(nn.Module):
             aux["pred_depth"] = outputs[5]
         pred_target_speed = outputs[1]
         pred_checkpoint = outputs[2]
+        prior_checkpoint = prior_outputs[2].detach()
         if self.output_residual_head is not None and patch.last_fused is not None:
             pred_checkpoint, pred_target_speed, residual_stats = self.output_residual_head(
                 patch.last_fused.float(),
@@ -829,6 +1128,10 @@ class _TaskAdapterForward(nn.Module):
                 pred_target_speed,
             )
             aux.update(residual_stats)
+        aux["pred_checkpoint"] = pred_checkpoint
+        aux["pred_target_speed_logits"] = pred_target_speed
+        aux["prior_checkpoint"] = prior_checkpoint
+        aux["prior_target_speed_logits"] = prior_outputs[1].detach() if prior_outputs[1] is not None else None
         pred_target = base_target_from_checkpoint(
             pred_checkpoint=pred_checkpoint,
             pred_target_speed=pred_target_speed,
@@ -849,6 +1152,97 @@ class _TaskAdapterForward(nn.Module):
                 aux["control"] = self.control_head(aux_feature)
         return pred_target, patch.drift_loss(scalar.device).reshape(1), prior_target, aux
 
+    def _forward_post_ensemble(
+        self,
+        scalar: torch.Tensor,
+        camera: torch.Tensor,
+        lidar: torch.Tensor,
+        target_dim: int,
+        speed_dim: int,
+        command: torch.Tensor | None,
+        target_point: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+        if self.output_residual_head is None:
+            raise RuntimeError("post-ensemble scope requires an output residual head")
+        inputs = prepare_transfuserpp_inputs(
+            scalar=scalar,
+            camera=camera,
+            lidar=lidar,
+            cameras=self.cameras,
+            config=self.config,
+            command_mode=self.command_mode,
+            tfpp_camera=self.tfpp_camera,
+            camera_crop_shift_x_px=self.camera_crop_shift_x_px,
+            camera_crop_shift_y_px=self.camera_crop_shift_y_px,
+            camera_crop_scale=self.camera_crop_scale,
+            camera_ground_plane_warp=self.camera_ground_plane_warp,
+            camera_ground_plane_source_pose=self.camera_ground_plane_source_pose,
+            camera_ground_plane_target_pose=self.camera_ground_plane_target_pose,
+            camera_ground_plane_z_m=self.camera_ground_plane_z_m,
+            lidar_shift_x_m=self.lidar_shift_x_m,
+            lidar_shift_y_m=self.lidar_shift_y_m,
+            lidar_pixels_per_meter=self.lidar_pixels_per_meter,
+            command_override=command,
+            target_point_override=target_point,
+        )
+        fused_features: list[torch.Tensor] = []
+        checkpoints: list[torch.Tensor] = []
+        speed_logits: list[torch.Tensor] = []
+        speed_contexts: list[torch.Tensor] = []
+        for ensemble_net, captured, speed_capture in zip(
+            [self.net, *self.ensemble_nets],
+            self._ensemble_captures,
+            self._ensemble_speed_contexts,
+        ):
+            captured.clear()
+            speed_capture.clear()
+            with torch.no_grad():
+                outputs = ensemble_net(**inputs)
+            fused = captured.get(FUSED_FEATURE_NAME)
+            if fused is None:
+                raise RuntimeError("TF++ ensemble capture did not produce a fused feature")
+            fused_features.append(fused.detach())
+            speed_context = speed_capture.get("target_speed_input")
+            if speed_context is None:
+                raise RuntimeError("TF++ ensemble capture did not produce a target-speed input")
+            speed_contexts.append(speed_context.detach())
+            speed_logits.append(outputs[1].detach())
+            checkpoints.append(outputs[2].detach())
+
+        mean_fused = torch.stack(fused_features, dim=0).mean(dim=0)
+        mean_speed_context = torch.stack(speed_contexts, dim=0).mean(dim=0)
+        output_context = mean_speed_context if self.output_residual_context == "target_speed_input" else mean_fused
+        mean_checkpoint = torch.stack(checkpoints, dim=0).mean(dim=0)
+        ensemble_log_probs = aggregate_target_speed_logits(speed_logits)
+        pred_checkpoint, pred_target_speed, residual_stats = self.output_residual_head(
+            output_context.float(),
+            mean_checkpoint,
+            ensemble_log_probs,
+        )
+        aux: dict[str, torch.Tensor] = dict(residual_stats)
+        aux["pred_checkpoint"] = pred_checkpoint
+        aux["pred_target_speed_logits"] = pred_target_speed
+        aux["prior_checkpoint"] = mean_checkpoint
+        aux["prior_target_speed_logits"] = ensemble_log_probs.detach()
+        prior_target = base_target_from_checkpoint(
+            pred_checkpoint=mean_checkpoint,
+            pred_target_speed=ensemble_log_probs,
+            scalar=scalar,
+            config=self.config,
+            target_dim=int(target_dim),
+            speed_dim=int(speed_dim),
+        ).detach()
+        pred_target = base_target_from_checkpoint(
+            pred_checkpoint=pred_checkpoint,
+            pred_target_speed=pred_target_speed,
+            scalar=scalar,
+            config=self.config,
+            target_dim=int(target_dim),
+            speed_dim=int(speed_dim),
+        )
+        zero = torch.zeros((1,), dtype=torch.float32, device=scalar.device)
+        return pred_target, zero, prior_target, aux
+
 
 def _infer_feature_shapes(net: nn.Module, config, loader: DataLoader, cameras: list[str], args, device: torch.device):
     captured, restore = _capture_backbone_feature_fusion_features(net)
@@ -857,6 +1251,19 @@ def _infer_feature_shapes(net: nn.Module, config, loader: DataLoader, cameras: l
         scalar = batch["scalar"].to(device, non_blocking=True)
         camera = batch["camera"].to(device, non_blocking=True)
         lidar = batch["lidar"].to(device, non_blocking=True)
+        command = batch.get("tfpp_command")
+        if command is not None:
+            command = command.to(device, non_blocking=True)
+        target_point = batch.get("tfpp_target_point")
+        target_point_mask = batch.get("tfpp_target_point_mask")
+        if bool(args.require_tfpp_target_point):
+            if target_point is None or target_point_mask is None:
+                raise RuntimeError("--require-tfpp-target-point requires measurement target-point labels")
+            if not bool(torch.all(target_point_mask > 0.5)):
+                invalid = int(torch.sum(target_point_mask <= 0.5).item())
+                raise RuntimeError(f"batch contains {invalid} samples without a measurement target_point")
+        if target_point is not None:
+            target_point = target_point.to(device, non_blocking=True)
         inputs = prepare_transfuserpp_inputs(
             scalar=scalar,
             camera=camera,
@@ -875,6 +1282,8 @@ def _infer_feature_shapes(net: nn.Module, config, loader: DataLoader, cameras: l
             lidar_shift_x_m=float(args.lidar_canonical_shift_x_m),
             lidar_shift_y_m=float(args.lidar_canonical_shift_y_m),
             lidar_pixels_per_meter=float(args.lidar_pixels_per_meter),
+            command_override=command,
+            target_point_override=target_point,
         )
         captured.clear()
         with torch.no_grad():
@@ -1052,6 +1461,15 @@ def _losses(
         torch.mean(nn.functional.smooth_l1_loss(pred_speed, prior_speed_target, reduction="none"), dim=1),
         effective_weight,
     )
+    teacher_checkpoint = torch.zeros((), dtype=torch.float32, device=device)
+    if "teacher_checkpoint" in aux and "pred_checkpoint" in aux:
+        student_checkpoint = aux["pred_checkpoint"].float()
+        target_checkpoint = aux["teacher_checkpoint"].to(device=device, dtype=torch.float32)
+        point_count = min(int(student_checkpoint.shape[1]), int(target_checkpoint.shape[1]))
+        teacher_checkpoint = nn.functional.smooth_l1_loss(
+            student_checkpoint[:, :point_count, :2],
+            target_checkpoint[:, :point_count, :2],
+        )
     controller_metrics = _controller_proxy_losses(
         pred_traj=pred_traj,
         pred_speed=pred_speed,
@@ -1072,6 +1490,300 @@ def _losses(
     residual_speed_gate = aux.get("output_residual_speed_gate", zero)
     residual_checkpoint_norm = aux.get("output_residual_checkpoint_norm", zero)
     residual_speed_norm = aux.get("output_residual_speed_norm", zero)
+
+    route_lateral = zero
+    route_heading = zero
+    route_aim_angle = zero
+    route_straight_identity = zero
+    route_turn_gate = zero
+    route_xy = zero
+    route_turn_ratio = zero
+    route_valid_ratio = zero
+    tfpp_checkpoint = zero
+    tfpp_target_speed = zero
+    tfpp_target_speed_weighted = zero
+    tfpp_speed_prior_kl = zero
+    tfpp_speed_correction_ce = zero
+    tfpp_speed_preserve_kl = zero
+    tfpp_speed_gate_bce = zero
+    speed_gate_for_metrics = None
+    speed_correction_for_metrics = None
+    speed_mask_for_metrics = None
+    tfpp_speed_preserve_residual = zero
+    tfpp_speed_correction_ratio = zero
+    tfpp_speed_runtime_mae = zero
+    tfpp_speed_over_correction_ratio = zero
+    tfpp_speed_under_correction_ratio = zero
+    tfpp_speed_policy_loss = zero
+    tfpp_checkpoint_drift = zero
+    tfpp_original_loss = zero
+    tfpp_speed_valid_ratio = zero
+    if "pred_checkpoint" in aux and "route_target" in batch:
+        route_pred = aux["pred_checkpoint"].float()
+        route_prior = aux.get("prior_checkpoint", route_pred.detach()).float()
+        route_target = batch["route_target"].to(device, non_blocking=True).float()
+        route_valid = _per_sample_vector(
+            batch["route_target_mask"].to(device, non_blocking=True), int(route_target.shape[0])
+        ) > 0.5
+        point_count = min(int(route_pred.shape[1]), int(route_target.shape[1]))
+        route_pred = route_pred[:, :point_count, :2]
+        route_prior = route_prior[:, :point_count, :2]
+        route_target = route_target[:, :point_count, :2]
+
+        target_end_heading = torch.atan2(route_target[:, -1, 1], route_target[:, -1, 0].clamp_min(1e-6))
+        target_max_lateral = route_target[..., 1].abs().amax(dim=1)
+        route_turn = route_valid & (
+            (target_max_lateral >= float(args.route_turn_lateral_threshold_m))
+            | (target_end_heading.abs() >= float(args.route_turn_angle_threshold_rad))
+        )
+        route_straight = route_valid & ~route_turn
+        valid_weight = effective_weight * route_valid.to(dtype=effective_weight.dtype)
+        turn_weight = effective_weight * route_turn.to(dtype=effective_weight.dtype)
+        straight_weight = effective_weight * route_straight.to(dtype=effective_weight.dtype)
+
+        route_xy_raw = nn.functional.smooth_l1_loss(route_pred, route_target, reduction="none").mean(dim=(1, 2))
+        route_lateral_raw = nn.functional.smooth_l1_loss(
+            route_pred[..., 1], route_target[..., 1], reduction="none"
+        ).mean(dim=1)
+        route_xy = _weighted_mean(route_xy_raw, valid_weight)
+        route_lateral = _weighted_mean(route_lateral_raw, turn_weight)
+
+        # TF++'s lateral PID does not consume segment-to-segment heading.  It
+        # selects one checkpoint and computes atan2(y, x) from the ego origin.
+        # Optimizing this normalized aim angle prevents a degenerate solution
+        # that merely translates the whole checkpoint path sideways while
+        # leaving the steering-relevant geometry unchanged.
+        pred_aim = torch.atan2(route_pred[..., 1], route_pred[..., 0].clamp_min(1e-3)) / (0.5 * torch.pi)
+        target_aim = torch.atan2(route_target[..., 1], route_target[..., 0].clamp_min(1e-3)) / (0.5 * torch.pi)
+        route_aim_angle_raw = nn.functional.smooth_l1_loss(
+            pred_aim, target_aim, reduction="none"
+        ).mean(dim=1)
+        route_aim_angle = _weighted_mean(route_aim_angle_raw, turn_weight)
+
+        if point_count >= 2:
+            pred_segment = route_pred[:, 1:] - route_pred[:, :-1]
+            target_segment = route_target[:, 1:] - route_target[:, :-1]
+            pred_unit = nn.functional.normalize(pred_segment, dim=2, eps=1e-6)
+            target_unit = nn.functional.normalize(target_segment, dim=2, eps=1e-6)
+            route_heading_raw = (1.0 - (pred_unit * target_unit).sum(dim=2)).mean(dim=1)
+            route_heading = _weighted_mean(route_heading_raw, turn_weight)
+
+        identity_raw = (route_pred[..., 1] - route_prior[..., 1]).abs().mean(dim=1)
+        route_straight_identity = _weighted_mean(identity_raw, straight_weight)
+        checkpoint_gate_per_sample = aux.get("_output_residual_checkpoint_gate_per_sample")
+        if checkpoint_gate_per_sample is not None:
+            gate_raw = nn.functional.binary_cross_entropy(
+                checkpoint_gate_per_sample.float().clamp(1e-6, 1.0 - 1e-6),
+                route_turn.to(dtype=torch.float32),
+                reduction="none",
+            )
+            route_turn_gate = _weighted_mean(gate_raw, valid_weight)
+        route_turn_ratio = route_turn.float().sum() / torch.clamp(route_valid.float().sum(), min=1.0)
+        route_valid_ratio = route_valid.float().mean()
+
+    # Exact controller-input objective used by the released TF++ training code:
+    # L1 on the same-frame PDM spatial checkpoints and cross entropy on the
+    # same-frame PDM target-speed two-hot distribution.  This deliberately does
+    # not reuse the temporal ego-pose / future-realized-speed targets in the
+    # Teach2Drive token index.
+    if "pred_checkpoint" in aux and "tfpp_target_speed_twohot" in batch:
+        exact_checkpoint_pred = aux["pred_checkpoint"].float()
+        exact_checkpoint_prior = aux.get("prior_checkpoint", exact_checkpoint_pred.detach()).float()
+        tfpp_checkpoint_drift = torch.max(torch.abs(exact_checkpoint_pred - exact_checkpoint_prior))
+        exact_checkpoint_target = batch["route_target"].to(device, non_blocking=True).float()
+        exact_checkpoint_mask = _per_sample_vector(
+            batch["route_target_mask"].to(device, non_blocking=True),
+            int(exact_checkpoint_target.shape[0]),
+        )
+        exact_point_count = min(
+            int(exact_checkpoint_pred.shape[1]), int(exact_checkpoint_target.shape[1])
+        )
+        exact_checkpoint_raw = torch.abs(
+            exact_checkpoint_pred[:, :exact_point_count, :2]
+            - exact_checkpoint_target[:, :exact_point_count, :2]
+        ).mean(dim=(1, 2))
+        tfpp_checkpoint = torch.sum(exact_checkpoint_raw * exact_checkpoint_mask) / torch.clamp(
+            exact_checkpoint_mask.sum(), min=1e-6
+        )
+
+        speed_logits = aux.get("pred_target_speed_logits")
+        if speed_logits is not None:
+            speed_logits = speed_logits.float()
+            speed_twohot = batch["tfpp_target_speed_twohot"].to(device, non_blocking=True).float()
+            speed_mask = _per_sample_vector(
+                batch["tfpp_target_speed_mask"].to(device, non_blocking=True),
+                int(speed_twohot.shape[0]),
+            )
+            speed_class_count = min(int(speed_logits.shape[1]), int(speed_twohot.shape[1]))
+            speed_ce_raw = -(
+                speed_twohot[:, :speed_class_count]
+                * nn.functional.log_softmax(speed_logits[:, :speed_class_count], dim=1)
+            ).sum(dim=1)
+            tfpp_target_speed = torch.sum(speed_ce_raw * speed_mask) / torch.clamp(
+                speed_mask.sum(), min=1e-6
+            )
+            speed_train_weight = speed_mask
+            if not bool(args.tfpp_speed_exact_sample_weighting):
+                # Legacy behavior reweighted this same-frame TF++ target with
+                # temporal future-pose labels from the generic token index.
+                speed_train_weight = speed_train_weight * effective_weight
+            tfpp_target_speed_weighted = torch.sum(speed_ce_raw * speed_train_weight) / torch.clamp(
+                speed_train_weight.sum(), min=1e-6
+            )
+            prior_speed_logits = aux.get("prior_target_speed_logits")
+            if prior_speed_logits is not None:
+                prior_speed_logits = prior_speed_logits.float()[:, :speed_class_count].detach()
+                prior_log_prob = nn.functional.log_softmax(prior_speed_logits, dim=1)
+                prior_prob = prior_log_prob.exp()
+                adapted_log_prob = nn.functional.log_softmax(speed_logits[:, :speed_class_count], dim=1)
+                speed_kl_raw = torch.sum(
+                    prior_prob * (prior_log_prob - adapted_log_prob), dim=1
+                )
+                tfpp_speed_prior_kl = torch.sum(speed_kl_raw * speed_mask) / torch.clamp(
+                    speed_mask.sum(), min=1e-6
+                )
+                if bool(args.tfpp_speed_correction_only):
+                    # Correct only frames selected by the configured sparse policy.
+                    # Runtime-scalar mode mirrors SensorAgent's weighted speed and
+                    # hard-brake threshold; all other frames retain a strong prior.
+                    target_distribution = speed_twohot[:, :speed_class_count]
+                    target_distribution = target_distribution / target_distribution.sum(
+                        dim=1, keepdim=True
+                    ).clamp_min(1e-6)
+                    correction_distribution = target_distribution
+                    vehicle_hazard_mask = (
+                        batch["tfpp_hazard"]
+                        .to(device, non_blocking=True)
+                        .float()
+                        .reshape(speed_logits.shape[0], -1)[:, 2]
+                    )
+                    if (
+                        int(args.tfpp_vehicle_hazard_lead_frames) > 0
+                        and str(args.tfpp_speed_correction_target)
+                        in {
+                            "runtime_vehicle_hazard_over",
+                            "runtime_vehicle_hazard_band",
+                        }
+                    ):
+                        vehicle_hazard_mask = (
+                            batch["tfpp_vehicle_hazard_lead"]
+                            .to(device, non_blocking=True)
+                            .float()
+                            .reshape(-1)
+                        )
+                        correction_distribution = tfpp_vehicle_hazard_lead_target(
+                            target_distribution,
+                            vehicle_hazard_mask,
+                        )
+                    correction_target, prior_runtime_speed, target_runtime_speed = (
+                        tfpp_speed_correction_mask(
+                            prior_speed_logits,
+                            correction_distribution,
+                            torch.as_tensor(
+                                args._tfpp_target_speeds,
+                                device=device,
+                                dtype=torch.float32,
+                            )[:speed_class_count],
+                            mode=str(args.tfpp_speed_correction_target),
+                            support_threshold=float(args.tfpp_speed_correction_support_threshold),
+                            runtime_scalar_threshold_mps=float(
+                                args.tfpp_speed_correction_runtime_threshold_mps
+                            ),
+                            runtime_scalar_max_prior_mps=float(
+                                args.tfpp_speed_correction_runtime_max_prior_mps
+                            ),
+                            brake_probability_threshold=float(
+                                args.tfpp_runtime_brake_probability_threshold
+                            ),
+                            hazard_mask=(
+                                batch["tfpp_hazard"]
+                                .to(device, non_blocking=True)
+                                .float()
+                                .reshape(speed_logits.shape[0], -1)
+                                .amax(dim=1)
+                                if str(args.tfpp_speed_correction_target) == "runtime_hazard_over"
+                                else vehicle_hazard_mask
+                                if str(args.tfpp_speed_correction_target)
+                                in {
+                                    "runtime_vehicle_hazard_over",
+                                    "runtime_vehicle_hazard_band",
+                                }
+                                else None
+                            ),
+                        )
+                    )
+                    if str(args.tfpp_speed_correction_target) in {
+                        "runtime_vehicle_hazard_over",
+                        "runtime_vehicle_hazard_band",
+                    }:
+                        # Use the possibly anticipatory brake target for the
+                        # correction branch while preserving the exact current
+                        # PDM target metric above for auditability.
+                        correction_speed_ce_raw = -(
+                            correction_distribution * adapted_log_prob
+                        ).sum(dim=1)
+                    else:
+                        correction_speed_ce_raw = speed_ce_raw
+                    correction_weight = speed_train_weight * correction_target
+                    preserve_weight = speed_train_weight * (1.0 - correction_target)
+                    tfpp_speed_correction_ce = torch.sum(
+                        correction_speed_ce_raw * correction_weight
+                    ) / torch.clamp(correction_weight.sum(), min=1e-6)
+                    tfpp_speed_preserve_kl = torch.sum(
+                        speed_kl_raw * preserve_weight
+                    ) / torch.clamp(preserve_weight.sum(), min=1e-6)
+                    speed_gate_per_sample = aux.get("_output_residual_speed_gate_per_sample")
+                    if speed_gate_per_sample is not None:
+                        gate = speed_gate_per_sample.float().clamp(1e-6, 1.0 - 1e-6)
+                        speed_gate_for_metrics = gate.detach()
+                        speed_correction_for_metrics = correction_target.detach()
+                        speed_mask_for_metrics = speed_mask.detach()
+                        gate_raw = -(
+                            float(args.tfpp_speed_gate_positive_weight)
+                            * correction_target
+                            * torch.log(gate)
+                            + (1.0 - correction_target) * torch.log1p(-gate)
+                        )
+                        tfpp_speed_gate_bce = torch.sum(
+                            gate_raw * speed_train_weight
+                        ) / torch.clamp(speed_train_weight.sum(), min=1e-6)
+                    speed_norm_per_sample = aux.get("_output_residual_speed_norm_per_sample")
+                    if speed_norm_per_sample is not None:
+                        tfpp_speed_preserve_residual = torch.sum(
+                            speed_norm_per_sample.float() * preserve_weight
+                        ) / torch.clamp(preserve_weight.sum(), min=1e-6)
+                    tfpp_speed_correction_ratio = torch.sum(
+                        correction_target * speed_mask
+                    ) / torch.clamp(speed_mask.sum(), min=1e-6)
+                    runtime_error = prior_runtime_speed - target_runtime_speed
+                    tfpp_speed_runtime_mae = torch.sum(
+                        torch.abs(runtime_error) * speed_mask
+                    ) / torch.clamp(speed_mask.sum(), min=1e-6)
+                    tfpp_speed_over_correction_ratio = torch.sum(
+                        correction_target * (runtime_error > 0.0).float() * speed_mask
+                    ) / torch.clamp(speed_mask.sum(), min=1e-6)
+                    tfpp_speed_under_correction_ratio = torch.sum(
+                        correction_target * (runtime_error < 0.0).float() * speed_mask
+                    ) / torch.clamp(speed_mask.sum(), min=1e-6)
+            tfpp_speed_valid_ratio = speed_mask.mean()
+        tfpp_original_loss = (
+            float(args.tfpp_checkpoint_loss_weight) * tfpp_checkpoint
+            + float(args.tfpp_target_speed_loss_weight) * tfpp_target_speed
+        )
+        if bool(args.tfpp_speed_correction_only):
+            tfpp_speed_policy_loss = (
+                float(args.tfpp_target_speed_loss_weight) * tfpp_speed_correction_ce
+                + float(args.tfpp_speed_prior_kl_loss_weight) * tfpp_speed_preserve_kl
+                + float(args.tfpp_speed_gate_loss_weight) * tfpp_speed_gate_bce
+                + float(args.output_residual_speed_norm_loss_weight) * tfpp_speed_preserve_residual
+            )
+        else:
+            tfpp_speed_policy_loss = (
+                float(args.tfpp_target_speed_loss_weight) * tfpp_target_speed_weighted
+                + float(args.tfpp_speed_prior_kl_loss_weight) * tfpp_speed_prior_kl
+                + float(args.output_prior_speed_loss_weight) * prior_speed
+                + float(args.output_residual_speed_norm_loss_weight) * residual_speed_norm
+            )
 
     stop_state_aux = zero
     if "stop_state" in aux:
@@ -1109,6 +1821,31 @@ def _losses(
         + float(args.pdm_plan_throttle_loss_weight) * controller_metrics["plan_throttle_error"]
         + float(args.pdm_plan_brake_loss_weight) * controller_metrics["plan_brake_error"]
     )
+    if bool(args.teacher_distill_only):
+        total = (
+            float(args.feature_drift_loss_weight) * drift
+            + float(args.teacher_checkpoint_loss_weight) * teacher_checkpoint
+            + float(args.output_prior_speed_loss_weight) * prior_speed
+        )
+    elif bool(args.route_target_only):
+        # Route-only training is used for the policy-preserving planner-output
+        # adapter.  Keep the explicit TF++ output priors active here as well;
+        # previously these weights were silently ignored by this branch, so a
+        # turn sample could be pulled toward the expert path without any anchor
+        # to the pretrained TF++ policy.
+        total = (
+            float(args.route_lateral_loss_weight) * route_lateral
+            + float(args.route_heading_loss_weight) * route_heading
+            + float(args.route_aim_angle_loss_weight) * route_aim_angle
+            + float(args.route_straight_identity_loss_weight) * route_straight_identity
+            + float(args.route_turn_gate_loss_weight) * route_turn_gate
+            + float(args.output_prior_xy_loss_weight) * prior_xy
+            + float(args.output_prior_speed_loss_weight) * prior_speed
+        )
+    elif bool(args.tfpp_original_objective):
+        total = tfpp_original_loss
+    elif bool(args.tfpp_speed_only_objective):
+        total = tfpp_speed_policy_loss
     metrics = {
         "loss": total,
         "xy": xy,
@@ -1129,6 +1866,7 @@ def _losses(
         "drift": drift,
         "prior_xy": prior_xy,
         "prior_speed": prior_speed,
+        "teacher_checkpoint": teacher_checkpoint,
         "controller_proxy": controller_metrics["controller_proxy"],
         "plan_steer_error": controller_metrics["plan_steer_error"],
         "plan_throttle_error": controller_metrics["plan_throttle_error"],
@@ -1138,6 +1876,30 @@ def _losses(
         "output_residual_speed_gate": residual_speed_gate,
         "output_residual_checkpoint_norm": residual_checkpoint_norm,
         "output_residual_speed_norm": residual_speed_norm,
+        "route_lateral": route_lateral,
+        "route_heading": route_heading,
+        "route_aim_angle": route_aim_angle,
+        "route_straight_identity": route_straight_identity,
+        "route_turn_gate": route_turn_gate,
+        "route_xy": route_xy,
+        "route_turn_ratio": route_turn_ratio,
+        "route_valid_ratio": route_valid_ratio,
+        "tfpp_checkpoint": tfpp_checkpoint,
+        "tfpp_target_speed": tfpp_target_speed,
+        "tfpp_target_speed_weighted": tfpp_target_speed_weighted,
+        "tfpp_speed_prior_kl": tfpp_speed_prior_kl,
+        "tfpp_speed_correction_ce": tfpp_speed_correction_ce,
+        "tfpp_speed_preserve_kl": tfpp_speed_preserve_kl,
+        "tfpp_speed_gate_bce": tfpp_speed_gate_bce,
+        "tfpp_speed_preserve_residual": tfpp_speed_preserve_residual,
+        "tfpp_speed_correction_ratio": tfpp_speed_correction_ratio,
+        "tfpp_speed_runtime_mae": tfpp_speed_runtime_mae,
+        "tfpp_speed_over_correction_ratio": tfpp_speed_over_correction_ratio,
+        "tfpp_speed_under_correction_ratio": tfpp_speed_under_correction_ratio,
+        "tfpp_speed_policy_loss": tfpp_speed_policy_loss,
+        "tfpp_checkpoint_drift": tfpp_checkpoint_drift,
+        "tfpp_original_loss": tfpp_original_loss,
+        "tfpp_speed_valid_ratio": tfpp_speed_valid_ratio,
         "stop_state_aux": stop_state_aux,
         "stop_reason_aux": stop_reason_aux,
         "moving_ratio": moving.float().mean(),
@@ -1163,6 +1925,27 @@ def _losses(
     for name in ("plan_brake_recall", "plan_go_recall", "plan_steer_close", "plan_throttle_close"):
         metrics[f"{name}_num"] = controller_metrics[f"{name}_num"]
         metrics[f"{name}_den"] = controller_metrics[f"{name}_den"]
+    if speed_gate_for_metrics is not None:
+        positive = speed_correction_for_metrics * speed_mask_for_metrics
+        negative = (1.0 - speed_correction_for_metrics) * speed_mask_for_metrics
+        gate_on = (speed_gate_for_metrics >= 0.5).float()
+        metrics["tfpp_speed_gate_positive_mean_num"] = torch.sum(speed_gate_for_metrics * positive)
+        metrics["tfpp_speed_gate_positive_mean_den"] = torch.sum(positive)
+        metrics["tfpp_speed_gate_negative_mean_num"] = torch.sum(speed_gate_for_metrics * negative)
+        metrics["tfpp_speed_gate_negative_mean_den"] = torch.sum(negative)
+        metrics["tfpp_speed_gate_recall_num"] = torch.sum(gate_on * positive)
+        metrics["tfpp_speed_gate_recall_den"] = torch.sum(positive)
+        metrics["tfpp_speed_gate_false_positive_num"] = torch.sum(gate_on * negative)
+        metrics["tfpp_speed_gate_false_positive_den"] = torch.sum(negative)
+    else:
+        for name in (
+            "tfpp_speed_gate_positive_mean",
+            "tfpp_speed_gate_negative_mean",
+            "tfpp_speed_gate_recall",
+            "tfpp_speed_gate_false_positive",
+        ):
+            metrics[f"{name}_num"] = zero
+            metrics[f"{name}_den"] = zero
     return metrics
 
 
@@ -1251,6 +2034,7 @@ def _run_epoch(model, loader, optimizer, device, args, train: bool, epoch: int, 
         "drift",
         "prior_xy",
         "prior_speed",
+        "teacher_checkpoint",
         "controller_proxy",
         "plan_steer_error",
         "plan_throttle_error",
@@ -1260,6 +2044,30 @@ def _run_epoch(model, loader, optimizer, device, args, train: bool, epoch: int, 
         "output_residual_speed_gate",
         "output_residual_checkpoint_norm",
         "output_residual_speed_norm",
+        "route_lateral",
+        "route_heading",
+        "route_aim_angle",
+        "route_straight_identity",
+        "route_turn_gate",
+        "route_xy",
+        "route_turn_ratio",
+        "route_valid_ratio",
+        "tfpp_checkpoint",
+        "tfpp_target_speed",
+        "tfpp_target_speed_weighted",
+        "tfpp_speed_prior_kl",
+        "tfpp_speed_correction_ce",
+        "tfpp_speed_preserve_kl",
+        "tfpp_speed_gate_bce",
+        "tfpp_speed_preserve_residual",
+        "tfpp_speed_correction_ratio",
+        "tfpp_speed_runtime_mae",
+        "tfpp_speed_over_correction_ratio",
+        "tfpp_speed_under_correction_ratio",
+        "tfpp_speed_policy_loss",
+        "tfpp_checkpoint_drift",
+        "tfpp_original_loss",
+        "tfpp_speed_valid_ratio",
         "stop_state_aux",
         "stop_reason_aux",
         "moving_ratio",
@@ -1290,6 +2098,10 @@ def _run_epoch(model, loader, optimizer, device, args, train: bool, epoch: int, 
         "plan_go_recall",
         "plan_steer_close",
         "plan_throttle_close",
+        "tfpp_speed_gate_positive_mean",
+        "tfpp_speed_gate_negative_mean",
+        "tfpp_speed_gate_recall",
+        "tfpp_speed_gate_false_positive",
     )
     totals = {name: 0.0 for name in metric_names}
     for name in rate_metric_names:
@@ -1309,9 +2121,35 @@ def _run_epoch(model, loader, optimizer, device, args, train: bool, epoch: int, 
         scalar = batch["scalar"].to(device, non_blocking=True)
         camera = batch["camera"].to(device, non_blocking=True)
         lidar = batch["lidar"].to(device, non_blocking=True)
+        command = batch.get("tfpp_command")
+        if command is not None:
+            command = command.to(device, non_blocking=True)
+        target_point = batch.get("tfpp_target_point")
+        target_point_mask = batch.get("tfpp_target_point_mask")
+        if bool(args.require_tfpp_target_point):
+            if target_point is None or target_point_mask is None:
+                raise RuntimeError("--require-tfpp-target-point requires measurement target-point labels")
+            if not bool(torch.all(target_point_mask > 0.5)):
+                invalid = int(torch.sum(target_point_mask <= 0.5).item())
+                raise RuntimeError(f"batch contains {invalid} samples without a measurement target_point")
+        if target_point is not None:
+            target_point = target_point.to(device, non_blocking=True)
         camera_teacher = batch.get("camera_teacher")
         if camera_teacher is not None:
             camera_teacher = camera_teacher.to(device, non_blocking=True)
+        if bool(args.teacher_view_as_input):
+            if camera_teacher is None:
+                raise RuntimeError("--teacher-view-as-input requires --teacher-view-root")
+            if camera_teacher.shape[1] != camera.shape[1]:
+                if camera.shape[1] != 1 or camera_teacher.shape[1] != 1:
+                    raise ValueError(
+                        "teacher-view input must match the configured camera count: "
+                        f"input={tuple(camera.shape)} teacher={tuple(camera_teacher.shape)}"
+                    )
+            camera = camera_teacher
+            # This mode is used for stage-1 vehicle adaptation. The canonical
+            # view is the actual student input, not a second distillation pass.
+            camera_teacher = None
         loss_batch = batch
         if (train or force_perturb) and float(perturb_cfg["prob"]) > 0.0:
             camera, scalar, _pt = _apply_recovery_perturbation(
@@ -1320,14 +2158,44 @@ def _run_epoch(model, loader, optimizer, device, args, train: bool, epoch: int, 
             loss_batch = dict(batch)
             loss_batch["target"] = _pt
         with torch.set_grad_enabled(train):
+            external_teacher_feats = None
+            external_teacher_target = None
+            frozen_teacher = getattr(args, "_frozen_init_teacher", None)
+            if frozen_teacher is not None:
+                if camera_teacher is None:
+                    raise RuntimeError("frozen init teacher requires paired canonical camera input")
+                frozen_teacher.set_runtime_mode(False)
+                with torch.no_grad():
+                    external_teacher_target, _, _, teacher_aux = frozen_teacher(
+                        scalar,
+                        camera_teacher,
+                        lidar,
+                        target_dim=loss_batch["target"].shape[1],
+                        speed_dim=int(args.speed_dim),
+                        command=command,
+                        target_point=target_point,
+                        camera_teacher=None,
+                    )
+                    teacher_patch = frozen_teacher._ensure_patch()
+                    external_teacher_feats = {
+                        int(idx): feature.detach() for idx, feature in teacher_patch.last_stage_images.items()
+                    }
             pred_target, drift_loss, prior_target, aux = model(
                 scalar,
                 camera,
                 lidar,
                 target_dim=loss_batch["target"].shape[1],
                 speed_dim=int(args.speed_dim),
-                camera_teacher=camera_teacher,
+                command=command,
+                target_point=target_point,
+                camera_teacher=None if frozen_teacher is not None else camera_teacher,
+                external_teacher_feats=external_teacher_feats,
             )
+            if external_teacher_target is not None:
+                prior_target = external_teacher_target.detach()
+                teacher_checkpoint = teacher_aux.get("pred_checkpoint")
+                if teacher_checkpoint is not None:
+                    aux["teacher_checkpoint"] = teacher_checkpoint.detach()
             losses = _losses(pred_target, loss_batch, drift_loss, prior_target, aux, device, args)
             anchor_loss = _trainable_anchor_loss(model, getattr(args, "_trainable_anchor_state", {}), device)
             losses["anchor"] = anchor_loss
@@ -1392,7 +2260,29 @@ def _run_epoch(model, loader, optimizer, device, args, train: bool, epoch: int, 
                 f"plan={totals['plan_steer_error']/samples:.6f}/{totals['plan_throttle_error']/samples:.6f}/{totals['plan_brake_error']/samples:.6f} "
                 f"res={totals['output_residual_checkpoint_gate']/samples:.3f}/{totals['output_residual_speed_gate']/samples:.3f}/"
                 f"{totals['output_residual_checkpoint_norm']/samples:.3f}/{totals['output_residual_speed_norm']/samples:.3f} "
+                f"route={totals['route_lateral']/samples:.4f}/{totals['route_heading']/samples:.4f}/"
+                f"{totals['route_aim_angle']/samples:.4f}/"
+                f"{totals['route_straight_identity']/samples:.4f}/{totals['route_turn_gate']/samples:.4f} "
+                f"turn={totals['route_turn_ratio']/samples:.3f} valid={totals['route_valid_ratio']/samples:.3f} "
+                f"tfpp={totals['tfpp_checkpoint']/samples:.5f}/{totals['tfpp_target_speed']/samples:.5f}/"
+                f"{totals['tfpp_original_loss']/samples:.5f} speed_valid={totals['tfpp_speed_valid_ratio']/samples:.3f} "
+                f"speed_policy={totals['tfpp_target_speed_weighted']/samples:.5f}/"
+                f"{totals['tfpp_speed_prior_kl']/samples:.5f}/{totals['tfpp_speed_policy_loss']/samples:.5f} "
+                f"sparse={totals['tfpp_speed_correction_ce']/samples:.5f}/"
+                f"{totals['tfpp_speed_preserve_kl']/samples:.5f}/"
+                f"{totals['tfpp_speed_gate_bce']/samples:.5f}/"
+                f"{totals['tfpp_speed_preserve_residual']/samples:.5f}/"
+                f"{totals['tfpp_speed_correction_ratio']/samples:.3f} "
+                f"runtime={totals['tfpp_speed_runtime_mae']/samples:.3f}/"
+                f"{totals['tfpp_speed_over_correction_ratio']/samples:.3f}/"
+                f"{totals['tfpp_speed_under_correction_ratio']/samples:.3f} "
+                f"gate_sep={totals['tfpp_speed_gate_positive_mean_num']/max(totals['tfpp_speed_gate_positive_mean_den'], 1.0):.3f}/"
+                f"{totals['tfpp_speed_gate_negative_mean_num']/max(totals['tfpp_speed_gate_negative_mean_den'], 1.0):.3f}/"
+                f"{totals['tfpp_speed_gate_recall_num']/max(totals['tfpp_speed_gate_recall_den'], 1.0):.3f}/"
+                f"{totals['tfpp_speed_gate_false_positive_num']/max(totals['tfpp_speed_gate_false_positive_den'], 1.0):.3f} "
+                f"checkpoint_drift={totals['tfpp_checkpoint_drift']/samples:.3e} "
                 f"prior={totals['prior_xy']/samples:.6f}/{totals['prior_speed']/samples:.6f} "
+                f"teacher_cp={totals['teacher_checkpoint']/samples:.6f} "
                 f"aux={totals['control']/samples:.6f}/{totals['stop_state_aux']/samples:.6f}/{totals['stop_reason_aux']/samples:.6f} "
                 f"drift={totals['drift']/samples:.6f} xmodal={totals['xmodal']/samples:.4f} depth={totals['depth']/samples:.4f} moving={totals['moving_ratio']/samples:.3f} "
                 f"samples/s={samples/elapsed:.1f}",
@@ -1433,10 +2323,69 @@ def _run_epoch(model, loader, optimizer, device, args, train: bool, epoch: int, 
 
 
 def train(args: argparse.Namespace) -> None:
+    # The adapter head, DataLoader shuffle and weighted sampler must all start
+    # from the same seed; otherwise nominally identical closed-loop candidates
+    # are not meaningfully comparable.
+    np.random.seed(int(args.seed))
+    torch.manual_seed(int(args.seed))
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(int(args.seed))
+    if int(args.tfpp_vehicle_hazard_lead_frames) < 0:
+        raise ValueError("--tfpp-vehicle-hazard-lead-frames must be non-negative")
+    if str(args.output_residual_scope) == "post_ensemble":
+        if not bool(args.output_residual):
+            raise ValueError("post-ensemble output residual requires --output-residual")
+        ensemble_checkpoint_paths = [
+            item.strip() for item in str(args.ensemble_checkpoints).split(",") if item.strip()
+        ]
+        if len(ensemble_checkpoint_paths) < 2:
+            raise ValueError("post-ensemble output residual requires at least two --ensemble-checkpoints")
+        if bool(args.data_parallel):
+            raise ValueError("post-ensemble output residual does not support --data-parallel")
+    else:
+        ensemble_checkpoint_paths = []
+    if bool(args.tfpp_speed_only_objective):
+        conflicts = []
+        if bool(args.tfpp_original_objective):
+            conflicts.append("--tfpp-original-objective")
+        if bool(args.route_target_only):
+            conflicts.append("--route-target-only")
+        if bool(args.teacher_distill_only):
+            conflicts.append("--teacher-distill-only")
+        if conflicts:
+            raise ValueError(f"--tfpp-speed-only-objective conflicts with {conflicts}")
+        if not bool(args.output_residual):
+            raise ValueError("--tfpp-speed-only-objective requires --output-residual")
+        if abs(float(args.output_residual_checkpoint_scale)) > 1e-12:
+            raise ValueError("speed-only objective requires --output-residual-checkpoint-scale 0")
+        if int(args.lora_rank) != 0:
+            raise ValueError("speed-only objective requires --lora-rank 0")
+        if str(args.unfreeze_include).strip():
+            raise ValueError("speed-only objective forbids --unfreeze-include")
+        if str(args.stage_adapter_modalities).strip().lower() != "none":
+            raise ValueError("speed-only objective requires --stage-adapter-modalities none")
+        if not bool(args.disable_fusion_adapter):
+            raise ValueError("speed-only objective requires --disable-fusion-adapter")
+        if os.environ.get("T2D_BN_TRAIN_MODE", "0") == "1":
+            raise ValueError("speed-only objective forbids T2D_BN_TRAIN_MODE=1")
+    elif bool(args.tfpp_speed_correction_only):
+        raise ValueError("--tfpp-speed-correction-only requires --tfpp-speed-only-objective")
+
     out_dir = Path(args.out_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     cameras = _camera_list(args.cameras)
     train_indices, val_indices = split_by_episode(args.index, val_ratio=float(args.val_ratio), seed=int(args.seed))
+    uncapped_train_count, uncapped_val_count = len(train_indices), len(val_indices)
+    train_indices = _cap_samples_per_episode(args.index, train_indices, int(args.max_samples_per_episode))
+    val_indices = _cap_samples_per_episode(args.index, val_indices, int(args.max_samples_per_episode))
+    if int(args.max_samples_per_episode) > 0:
+        print(
+            "episode_sample_cap "
+            f"cap={int(args.max_samples_per_episode)} "
+            f"train={uncapped_train_count}->{len(train_indices)} "
+            f"val={uncapped_val_count}->{len(val_indices)}",
+            flush=True,
+        )
     if int(args.max_train_samples) > 0:
         train_indices = train_indices[: int(args.max_train_samples)]
     if int(args.max_val_samples) > 0:
@@ -1453,6 +2402,12 @@ def train(args: argparse.Namespace) -> None:
         teacher_view_root=_teacher_root,
         teacher_view_dirname=args.teacher_view_dirname,
         teacher_view_camera=args.tfpp_camera,
+        strict_sensor_geometry=True,
+        measurement_root=args.measurement_root or None,
+        route_target_len=int(args.route_target_len),
+        route_target_source=str(args.route_target_source),
+        future_ego_max_horizon_s=float(args.future_ego_max_horizon_s),
+        vehicle_hazard_lead_frames=int(args.tfpp_vehicle_hazard_lead_frames),
     )
     val_ds = Teach2DriveIndexDataset(
         args.index,
@@ -1464,11 +2419,45 @@ def train(args: argparse.Namespace) -> None:
         teacher_view_root=_teacher_root,
         teacher_view_dirname=args.teacher_view_dirname,
         teacher_view_camera=args.tfpp_camera,
+        strict_sensor_geometry=True,
+        measurement_root=args.measurement_root or None,
+        route_target_len=int(args.route_target_len),
+        route_target_source=str(args.route_target_source),
+        future_ego_max_horizon_s=float(args.future_ego_max_horizon_s),
+        vehicle_hazard_lead_frames=int(args.tfpp_vehicle_hazard_lead_frames),
     )
+    if train_ds.spatial_route_target_masks is not None:
+        train_valid = float(train_ds.spatial_route_target_masks[train_indices].mean())
+        val_valid = float(val_ds.spatial_route_target_masks[val_indices].mean())
+        print(
+            f"expert_spatial_targets train_valid={train_valid:.4f} val_valid={val_valid:.4f} "
+            f"horizon_s={float(args.future_ego_max_horizon_s):.2f}",
+            flush=True,
+        )
+    loader_generator = torch.Generator().manual_seed(int(args.seed))
+    train_sampler = None
+    if float(args.tfpp_vehicle_hazard_sample_weight) > 1.0:
+        sampler_weights, hazard_count = _vehicle_hazard_sample_weights(
+            train_ds, float(args.tfpp_vehicle_hazard_sample_weight)
+        )
+        train_sampler = WeightedRandomSampler(
+            sampler_weights,
+            num_samples=len(train_ds),
+            replacement=True,
+            generator=loader_generator,
+        )
+        print(
+            "vehicle_hazard_sampler "
+            f"weight={float(args.tfpp_vehicle_hazard_sample_weight):.3f} "
+            f"hazard={hazard_count}/{len(train_ds)}",
+            flush=True,
+        )
     train_loader = DataLoader(
         train_ds,
         batch_size=int(args.batch_size),
-        shuffle=True,
+        shuffle=train_sampler is None,
+        sampler=train_sampler,
+        generator=loader_generator,
         num_workers=int(args.num_workers),
         pin_memory=torch.cuda.is_available(),
         drop_last=True,  # v5: avoid size-1 last batch breaking BatchNorm train mode
@@ -1483,9 +2472,38 @@ def train(args: argparse.Namespace) -> None:
     )
     device = torch.device("cuda" if torch.cuda.is_available() and not args.cpu else "cpu")
     net, config, load_info = load_transfuserpp(args.garage_root, args.team_config, device=device, checkpoint=args.checkpoint)
+    args._tfpp_target_speeds = tuple(float(value) for value in config.target_speeds)
     net.eval()
     for param in net.parameters():
         param.requires_grad_(False)
+    ensemble_nets: list[nn.Module] = []
+    ensemble_load_infos: list[dict] = []
+    if str(args.output_residual_scope) == "post_ensemble":
+        primary_path = str(Path(args.checkpoint).expanduser().resolve()) if args.checkpoint else ""
+        resolved_paths = [str(Path(path).expanduser().resolve()) for path in ensemble_checkpoint_paths]
+        if primary_path not in resolved_paths:
+            raise ValueError("--checkpoint must be included in --ensemble-checkpoints")
+        for checkpoint_path in resolved_paths:
+            if checkpoint_path == primary_path:
+                ensemble_load_infos.append(dict(load_info))
+                continue
+            ensemble_net, ensemble_config, ensemble_info = load_transfuserpp(
+                args.garage_root,
+                args.team_config,
+                device=device,
+                checkpoint=checkpoint_path,
+            )
+            if list(getattr(ensemble_config, "target_speeds", [])) != list(getattr(config, "target_speeds", [])):
+                raise ValueError(f"ensemble target-speed classes differ for {checkpoint_path}")
+            ensemble_net.eval()
+            for parameter in ensemble_net.parameters():
+                parameter.requires_grad_(False)
+            ensemble_nets.append(ensemble_net)
+            ensemble_load_infos.append(dict(ensemble_info))
+        if len(ensemble_nets) + 1 != len(resolved_paths):
+            raise ValueError("ensemble checkpoint list contains duplicate primary checkpoint entries")
+        ensemble_checkpoint_paths = resolved_paths
+        print(f"post_ensemble checkpoints={ensemble_checkpoint_paths}", flush=True)
     peft_lora_modules: list[str] = []
     if int(args.lora_rank) > 0:
         peft_lora_modules = install_lora_adapters(
@@ -1498,6 +2516,13 @@ def train(args: argparse.Namespace) -> None:
         )
         if not peft_lora_modules:
             raise ValueError(f"No LoRA modules matched include={args.lora_include!r} exclude={args.lora_exclude!r}")
+        required_lora_modules = _split_patterns(args.lora_require_modules)
+        missing_lora_modules = [name for name in required_lora_modules if name not in peft_lora_modules]
+        if missing_lora_modules:
+            raise ValueError(
+                "Required LoRA modules were not installed: "
+                f"missing={missing_lora_modules} installed={peft_lora_modules}"
+            )
     unfrozen_tfpp_params = _unfreeze_matching_tfpp_parameters(net, args.unfreeze_include, args.unfreeze_exclude)
 
     probe_loader = DataLoader(
@@ -1556,6 +2581,10 @@ def train(args: argparse.Namespace) -> None:
         output_residual_speed_logit_scale=float(args.output_residual_speed_logit_scale),
         output_residual_gate_bias=float(args.output_residual_gate_bias),
         output_residual_dropout=float(args.output_residual_dropout),
+        output_residual_checkpoint_lateral_only=bool(args.output_residual_checkpoint_lateral_only),
+        output_residual_scope=str(args.output_residual_scope),
+        output_residual_context=str(args.output_residual_context),
+        ensemble_nets=ensemble_nets,
         camera_crop_shift_x_px=float(args.camera_crop_shift_x_px),
         camera_crop_shift_y_px=float(args.camera_crop_shift_y_px),
         camera_crop_scale=float(args.camera_crop_scale),
@@ -1567,7 +2596,31 @@ def train(args: argparse.Namespace) -> None:
         lidar_shift_y_m=float(args.lidar_canonical_shift_y_m),
         lidar_pixels_per_meter=float(args.lidar_pixels_per_meter),
     ).to(device)
+    if str(args.output_residual_scope) == "post_ensemble":
+        for parameter in model.adapter.parameters():
+            parameter.requires_grad_(False)
     init_extra_load_info = _load_task_checkpoint_extras(model, args.init_checkpoint, strict=False)
+    if bool(args.freeze_output_residual) and model.output_residual_head is not None:
+        for parameter in model.output_residual_head.parameters():
+            parameter.requires_grad_(False)
+    if bool(args.freeze_init_as_teacher):
+        if not args.init_checkpoint:
+            raise ValueError("--freeze-init-as-teacher requires --init-checkpoint")
+        frozen_teacher = copy.deepcopy(model).to(device)
+        # The canonical teacher represents frozen TF++ plus the learned stage-1
+        # vehicle-output correction.  Stage-2 camera adapters must not be active
+        # in this branch, especially because their stage-1 weights were unused.
+        frozen_teacher.stage_adapter_modalities = "none"
+        frozen_teacher.fusion_adapter_enabled = False
+        frozen_teacher.set_runtime_mode(False)
+        for parameter in frozen_teacher.parameters():
+            parameter.requires_grad_(False)
+        args._frozen_init_teacher = frozen_teacher
+    frozen_adapter_patterns = _split_patterns(args.freeze_adapter_include)
+    if frozen_adapter_patterns:
+        for parameter_name, parameter in model.named_parameters():
+            if parameter_name.startswith("adapter.") and _matches_any(parameter_name, frozen_adapter_patterns):
+                parameter.requires_grad_(False)
     if args.data_parallel and device.type == "cuda" and torch.cuda.device_count() > 1:
         print(f"Using DataParallel on {torch.cuda.device_count()} GPUs", flush=True)
         model = nn.DataParallel(model)
@@ -1628,6 +2681,8 @@ def train(args: argparse.Namespace) -> None:
             "count": int(len(unfrozen_tfpp_params)),
             "preview": list(unfrozen_tfpp_params[:80]),
         },
+        "tfpp_state_required": bool(unfrozen_tfpp_params)
+        or os.environ.get("T2D_BN_TRAIN_MODE", "0") == "1",
         "cameras": cameras,
         "tfpp_camera": args.tfpp_camera,
         "command_mode": args.command_mode,
@@ -1653,16 +2708,25 @@ def train(args: argparse.Namespace) -> None:
         "fusion_adapter_enabled": bool(fusion_adapter_enabled),
         "output_residual": {
             "enabled": bool(args.output_residual),
+            "scope": str(args.output_residual_scope),
+            "context": str(args.output_residual_context),
+            "context_dim": int(model.output_residual_context_channels),
             "hidden_dim": int(args.output_residual_hidden_dim),
             "checkpoint_scale": float(args.output_residual_checkpoint_scale),
             "speed_logit_scale": float(args.output_residual_speed_logit_scale),
             "gate_bias": float(args.output_residual_gate_bias),
             "dropout": float(args.output_residual_dropout),
+            "checkpoint_lateral_only": bool(args.output_residual_checkpoint_lateral_only),
             "checkpoint_dim": int((getattr(config, "predict_checkpoint_len", 10) or 10) * 2),
             "speed_classes": int(len(getattr(config, "target_speeds", [])) or 1),
+            "ensemble_checkpoints": list(ensemble_checkpoint_paths),
+            "ensemble_size": int(len(ensemble_checkpoint_paths)) if ensemble_checkpoint_paths else 1,
         },
+        "tfpp_ensemble_load_infos": ensemble_load_infos,
         "extrinsic_aware": bool(args.extrinsic_aware),
         "source_profile": args.source_profile,
+        "route_target_source": str(args.route_target_source),
+        "future_ego_max_horizon_s": float(args.future_ego_max_horizon_s),
         "extrinsic_vector": [float(v) for v in extrinsic_vector],
         "train_samples": int(len(train_ds)),
         "val_samples": int(len(val_ds)),
@@ -1719,13 +2783,16 @@ def train(args: argparse.Namespace) -> None:
 
     def save_task_checkpoint(path: Path, epoch: int, train_metrics: dict, val_metrics: dict, selection_value: float) -> None:
         raw_model = _raw_task_model(model)
+        tfpp_state_required = bool(metadata.get("tfpp_state_required", False))
         payload = {
             "model_state": _cpu_state(raw_model.adapter.state_dict()),
             "peft_lora_state": _cpu_state(lora_state_dict(raw_model.net)) if int(args.lora_rank) > 0 else {},
-            # v5: persist the FULL TF++ net (trained/unfrozen backbone + adapted BatchNorm
-            # running stats + LoRA base), so backbone-unfreeze and BN adaptation actually
-            # transfer to closed-loop eval instead of reverting to the frozen base weights.
-            "tfpp_state": _cpu_state(raw_model.net.state_dict()),
+            # A frozen-base adapter must preserve every member of the released
+            # three-network ensemble.  Saving model_0's full state here and
+            # restoring it onto all three members silently collapses that
+            # ensemble.  Full TF++ state is therefore persisted only when the
+            # base or BatchNorm state was intentionally trained.
+            "tfpp_state": _cpu_state(raw_model.net.state_dict()) if tfpp_state_required else {},
             "aux_state": raw_model.aux_state_dict(),
             "stage_feature_shapes": stage_feature_shapes,
             "fused_feature_shape": fused_feature_shape,
@@ -1792,7 +2859,16 @@ def train(args: argparse.Namespace) -> None:
                 f"lr={val_metrics['launch_go_recall']:.3f}/{val_metrics['release_go_recall']:.3f} "
                 f"res={val_metrics['output_residual_checkpoint_gate']:.3f}/{val_metrics['output_residual_speed_gate']:.3f}/"
                 f"{val_metrics['output_residual_checkpoint_norm']:.3f}/{val_metrics['output_residual_speed_norm']:.3f} "
+                f"gate_sep={val_metrics['tfpp_speed_gate_positive_mean']:.3f}/"
+                f"{val_metrics['tfpp_speed_gate_negative_mean']:.3f}/"
+                f"{val_metrics['tfpp_speed_gate_recall']:.3f}/"
+                f"{val_metrics['tfpp_speed_gate_false_positive']:.3f} "
+                f"route={val_metrics['route_lateral']:.5f}/{val_metrics['route_heading']:.5f}/"
+                f"{val_metrics['route_aim_angle']:.5f}/"
+                f"{val_metrics['route_straight_identity']:.5f}/{val_metrics['route_turn_gate']:.5f} "
+                f"turn={val_metrics['route_turn_ratio']:.3f} valid={val_metrics['route_valid_ratio']:.3f} "
                 f"prior={val_metrics['prior_xy']:.6f}/{val_metrics['prior_speed']:.6f} "
+                f"teacher_cp={val_metrics['teacher_checkpoint']:.6f} "
                 f"aux={val_metrics['control']:.6f}/{val_metrics['stop_state_aux']:.6f}/{val_metrics['stop_reason_aux']:.6f} "
                 f"drift={val_metrics['drift']:.6f} xmodal={val_metrics.get('xmodal', 0.0):.4f}",
                 flush=True,
@@ -1845,20 +2921,53 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Train a target-only task-driven TransFuser++ feature-then-fusion adapter.")
     parser.add_argument("--index", required=True)
     parser.add_argument("--episode-root-override", default="")
+    parser.add_argument(
+        "--measurement-root",
+        default="",
+        help="Raw paired-data root containing <source_route>/measurements/<step>.json.gz.",
+    )
+    parser.add_argument("--route-target-len", type=int, default=10)
+    parser.add_argument(
+        "--route-target-source",
+        choices=["measurement_route", "future_ego_path"],
+        default="measurement_route",
+        help="Spatial checkpoint supervision: navigation route or the expert's future driven ego path.",
+    )
+    parser.add_argument(
+        "--future-ego-max-horizon-s",
+        type=float,
+        default=6.0,
+        help="Maximum future time used to obtain distance-resampled expert ego checkpoints.",
+    )
     # v4 geometric-teacher distillation: root that holds <source_route>/<dirname>/<step>.jpg
     # reprojected x=-1.5 views. Empty -> disabled (drift stays a self-reference regularizer).
     parser.add_argument("--teacher-view-root", default="")
     parser.add_argument("--teacher-view-dirname", default="rgb_front_teacher_xm15")
+    parser.add_argument(
+        "--teacher-view-as-input",
+        action="store_true",
+        help="Use the paired teacher/canonical camera as the primary model input (stage-1 vehicle adaptation).",
+    )
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--garage-root", required=True)
     parser.add_argument("--team-config", required=True)
     parser.add_argument("--checkpoint", default="")
     parser.add_argument("--init-checkpoint", default="")
+    parser.add_argument(
+        "--freeze-init-as-teacher",
+        action="store_true",
+        help="Keep a frozen copy of the initialized stage-1 model as the canonical teacher.",
+    )
+    parser.add_argument(
+        "--freeze-adapter-include",
+        default="",
+        help="Comma-separated regexes for initialized adapter parameters to keep frozen during stage 2.",
+    )
     parser.add_argument("--init-param-anchor-loss-weight", type=float, default=0.0)
-    parser.add_argument("--cameras", default="left,front,right")
+    parser.add_argument("--cameras", default="front")
     parser.add_argument("--tfpp-camera", default="front")
     parser.add_argument("--command-mode", choices=["lane_follow", "target_angle"], default="target_angle")
-    parser.add_argument("--image-size", type=int, nargs=2, default=[640, 360], metavar=("WIDTH", "HEIGHT"))
+    parser.add_argument("--image-size", type=int, nargs=2, default=[1024, 512], metavar=("WIDTH", "HEIGHT"))
     parser.add_argument("--camera-crop-shift-x-px", type=float, default=0.0)
     parser.add_argument("--camera-crop-shift-y-px", type=float, default=0.0)
     parser.add_argument("--camera-crop-scale", type=float, default=1.0)
@@ -1878,7 +2987,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar=("X", "Y", "Z", "ROLL", "PITCH", "YAW"),
     )
     parser.add_argument("--camera-ground-plane-z-m", type=float, default=0.0)
-    parser.add_argument("--lidar-size", type=int, default=128)
+    parser.add_argument("--lidar-size", type=int, default=256)
     parser.add_argument("--extrinsic-aware", action="store_true")
     parser.add_argument("--source-profile", default="front_triplet_shifted", choices=["front_triplet_shifted", "tfpp_ego"])
     parser.add_argument("--extrinsic-hidden-dim", type=int, default=64)
@@ -1893,7 +3002,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--stage-adapter-modalities",
-        choices=["all", "camera", "lidar", "none"],
+        choices=["all", "camera", "camera_keep_lidar", "lidar", "none"],
         default="all",
         help="Which stage token streams are replaced by the learned adapter output.",
     )
@@ -1908,6 +3017,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="^join\\.,^checkpoint_decoder\\.(encoder|decoder)\\.,^target_speed_network\\.",
     )
     parser.add_argument("--lora-exclude", default="")
+    parser.add_argument(
+        "--lora-require-modules",
+        default="",
+        help="Comma-separated exact module names that must receive LoRA; fail before training if any are absent.",
+    )
     parser.add_argument(
         "--unfreeze-include",
         default="",
@@ -1962,11 +3076,124 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pdm-plan-throttle-loss-weight", type=float, default=0.0)
     parser.add_argument("--pdm-plan-brake-loss-weight", type=float, default=0.0)
     parser.add_argument("--output-residual", action="store_true")
+    parser.add_argument(
+        "--output-residual-scope",
+        choices=["per_model", "post_ensemble"],
+        default="per_model",
+        help="Apply the residual inside one TF++ member or after averaging the released ensemble probabilities.",
+    )
+    parser.add_argument(
+        "--output-residual-context",
+        choices=["fused_mean", "target_speed_input"],
+        default="fused_mean",
+        help="Context for the residual gate; target_speed_input preserves TF++ transformer spatial attention.",
+    )
+    parser.add_argument(
+        "--ensemble-checkpoints",
+        default="",
+        help="Comma-separated TF++ checkpoints used to form the post-ensemble training prior.",
+    )
     parser.add_argument("--output-residual-hidden-dim", type=int, default=256)
     parser.add_argument("--output-residual-checkpoint-scale", type=float, default=0.75)
     parser.add_argument("--output-residual-speed-logit-scale", type=float, default=1.5)
     parser.add_argument("--output-residual-gate-bias", type=float, default=-2.0)
     parser.add_argument("--output-residual-dropout", type=float, default=0.0)
+    parser.add_argument("--output-residual-checkpoint-lateral-only", action="store_true")
+    parser.add_argument(
+        "--freeze-output-residual",
+        action="store_true",
+        help="Load and deploy the output residual head, but exclude it from stage-2 optimization.",
+    )
+    parser.add_argument(
+        "--teacher-distill-only",
+        action="store_true",
+        help="Use only canonical-teacher feature, full-checkpoint, and speed distillation losses.",
+    )
+    parser.add_argument("--teacher-checkpoint-loss-weight", type=float, default=1.0)
+    parser.add_argument(
+        "--route-target-only",
+        action="store_true",
+        help="Train only against same-frame spatial route checkpoints; disable temporal/control objectives.",
+    )
+    parser.add_argument(
+        "--tfpp-original-objective",
+        action="store_true",
+        help=(
+            "Use the original TF++ controller-input objective: same-frame PDM route checkpoint L1 "
+            "plus direct PDM target-speed two-hot cross entropy."
+        ),
+    )
+    parser.add_argument(
+        "--tfpp-speed-only-objective",
+        action="store_true",
+        help=(
+            "Freeze TF++ checkpoints and optimize only a bounded target-speed-logit residual "
+            "using weighted PDM two-hot supervision plus a KL anchor to the original logits."
+        ),
+    )
+    parser.add_argument("--tfpp-checkpoint-loss-weight", type=float, default=1.0)
+    parser.add_argument("--tfpp-target-speed-loss-weight", type=float, default=1.0)
+    parser.add_argument("--tfpp-speed-prior-kl-loss-weight", type=float, default=0.0)
+    parser.add_argument("--output-residual-speed-norm-loss-weight", type=float, default=0.0)
+    parser.add_argument(
+        "--tfpp-speed-correction-only",
+        action="store_true",
+        help=(
+            "Supervise the speed residual only when frozen TF++ selects a class outside "
+            "the PDM two-hot support; preserve the original logits on all other samples."
+        ),
+    )
+    parser.add_argument(
+        "--tfpp-speed-correction-target",
+        choices=[
+            "support",
+            "runtime_scalar",
+            "runtime_hazard_over",
+            "runtime_vehicle_hazard_over",
+            "runtime_vehicle_hazard_band",
+        ],
+        default="support",
+        help=(
+            "Select correction frames by legacy argmax/two-hot support or by the absolute "
+            "error of SensorAgent's deployed probability-weighted target speed, or by "
+            "hazard-only over-speed under that same runtime contract, vehicle-only "
+            "over-speed at any approach speed, or a low-speed vehicle-hazard band "
+            "derived from oracle diagnostics."
+        ),
+    )
+    parser.add_argument("--tfpp-speed-correction-support-threshold", type=float, default=0.05)
+    parser.add_argument("--tfpp-speed-correction-runtime-threshold-mps", type=float, default=1.5)
+    parser.add_argument("--tfpp-speed-correction-runtime-max-prior-mps", type=float, default=2.0)
+    parser.add_argument("--tfpp-runtime-brake-probability-threshold", type=float, default=0.9)
+    parser.add_argument(
+        "--tfpp-speed-exact-sample-weighting",
+        action="store_true",
+        help="Do not reweight the exact same-frame speed objective with temporal pose labels.",
+    )
+    parser.add_argument("--tfpp-speed-gate-loss-weight", type=float, default=0.0)
+    parser.add_argument("--tfpp-speed-gate-positive-weight", type=float, default=1.0)
+    parser.add_argument(
+        "--tfpp-vehicle-hazard-lead-frames",
+        type=int,
+        default=0,
+        help=(
+            "Dilate vehicle-hazard supervision backward by this many dataset frames. "
+            "The paired 3 h corpus is sampled at 4 Hz, so 4 frames is one second."
+        ),
+    )
+    parser.add_argument(
+        "--tfpp-vehicle-hazard-sample-weight",
+        type=float,
+        default=1.0,
+        help="WeightedRandomSampler multiplier for frames tagged with vehicle_hazard.",
+    )
+    parser.add_argument("--route-lateral-loss-weight", type=float, default=1.0)
+    parser.add_argument("--route-heading-loss-weight", type=float, default=0.25)
+    parser.add_argument("--route-aim-angle-loss-weight", type=float, default=0.0)
+    parser.add_argument("--route-straight-identity-loss-weight", type=float, default=0.2)
+    parser.add_argument("--route-turn-gate-loss-weight", type=float, default=0.1)
+    parser.add_argument("--route-turn-lateral-threshold-m", type=float, default=0.5)
+    parser.add_argument("--route-turn-angle-threshold-rad", type=float, default=0.08)
     parser.add_argument("--stop-state-aux-loss-weight", type=float, default=0.0)
     parser.add_argument("--stop-reason-aux-loss-weight", type=float, default=0.0)
     parser.add_argument("--moving-speed-threshold", type=float, default=1.0)
@@ -1989,6 +3216,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--max-train-samples", type=int, default=0)
     parser.add_argument("--max-val-samples", type=int, default=0)
+    parser.add_argument(
+        "--max-samples-per-episode",
+        type=int,
+        default=0,
+        help="Uniformly cap samples from each episode so long stalled episodes cannot dominate training.",
+    )
+    parser.add_argument(
+        "--require-tfpp-target-point",
+        action="store_true",
+        help="Fail fast unless every sample has the exact measurement target_point used by TF++.",
+    )
     parser.add_argument("--step-log-every", type=int, default=50)
     parser.add_argument("--cpu", action="store_true")
     return parser

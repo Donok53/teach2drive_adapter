@@ -36,6 +36,8 @@ TFPP_SENSOR_CAMERA="${TFPP_SENSOR_CAMERA:-front}"
 TFPP_SENSOR_LIDAR="${TFPP_SENSOR_LIDAR:-top}"
 TFPP_ADAPTER_CHECKPOINT="${TFPP_ADAPTER_CHECKPOINT:-}"
 TFPP_FEATURE_THEN_FUSION_ADAPTER_CHECKPOINT="${TFPP_FEATURE_THEN_FUSION_ADAPTER_CHECKPOINT:-}"
+TFPP_VEHICLE_STEER_ADAPTER_CHECKPOINT="${TFPP_VEHICLE_STEER_ADAPTER_CHECKPOINT:-}"
+TFPP_VEHICLE_STEER_ADAPTER_BLEND="${TFPP_VEHICLE_STEER_ADAPTER_BLEND:-1.0}"
 TFPP_FEATURE_ADAPTER_BLEND="${TFPP_FEATURE_ADAPTER_BLEND:-}"
 TFPP_STAGE_FEATURE_ADAPTER_BLEND="${TFPP_STAGE_FEATURE_ADAPTER_BLEND:-}"
 TFPP_FUSION_ADAPTER_BLEND="${TFPP_FUSION_ADAPTER_BLEND:-}"
@@ -52,6 +54,7 @@ TFPP_RECORD_FPS="${TFPP_RECORD_FPS:-}"
 TFPP_RECORD_CODEC="${TFPP_RECORD_CODEC:-}"
 TFPP_RECORD_EVERY_N="${TFPP_RECORD_EVERY_N:-}"
 TFPP_RECORD_SCALE="${TFPP_RECORD_SCALE:-}"
+TFPP_OUTPUT_TRACE="${TFPP_OUTPUT_TRACE:-0}"
 SUMMARY_TSV="${SUMMARY_TSV:-${RUN_DIR}/summary.tsv}"
 ATTEMPT_TSV="${ATTEMPT_TSV:-${SUMMARY_TSV%.tsv}_attempts.tsv}"
 MISSION_TIMEOUT_SEC="${MISSION_TIMEOUT_SEC:-420}"
@@ -80,7 +83,7 @@ if [[ "${VIDEO_NOTION_COMPAT}" == "1" ]]; then
   fi
 fi
 
-mkdir -p "${RUN_DIR}/videos" "${RUN_DIR}/results" "${RUN_DIR}/logs"
+mkdir -p "${RUN_DIR}/videos" "${RUN_DIR}/results" "${RUN_DIR}/logs" "${RUN_DIR}/traces"
 
 if (( START_INDEX > 0 )) && [[ -f "${SUMMARY_TSV}" ]]; then
   :
@@ -270,6 +273,7 @@ while IFS= read -r ROUTE_XML || [[ -n "${ROUTE_XML}" ]]; do
     env
       ROUTE_XML="${ROUTE_XML}" \
       RUN_DIR="${RUN_DIR}" \
+      TFPP_DYNAMICS_ROUTE_INDEX="${idx}" \
       PORT="${PORT}" \
       TM_PORT="${TM_PORT}" \
       VIDEO_OUTPUT="${video}" \
@@ -301,6 +305,8 @@ while IFS= read -r ROUTE_XML || [[ -n "${ROUTE_XML}" ]]; do
       TFPP_SENSOR_LIDAR="${TFPP_SENSOR_LIDAR}" \
       TFPP_ADAPTER_CHECKPOINT="${TFPP_ADAPTER_CHECKPOINT}" \
       TFPP_FEATURE_THEN_FUSION_ADAPTER_CHECKPOINT="${TFPP_FEATURE_THEN_FUSION_ADAPTER_CHECKPOINT}" \
+      TFPP_VEHICLE_STEER_ADAPTER_CHECKPOINT="${TFPP_VEHICLE_STEER_ADAPTER_CHECKPOINT}" \
+      TFPP_VEHICLE_STEER_ADAPTER_BLEND="${TFPP_VEHICLE_STEER_ADAPTER_BLEND}" \
       TFPP_FEATURE_ADAPTER_BLEND="${TFPP_FEATURE_ADAPTER_BLEND}" \
       TFPP_STAGE_FEATURE_ADAPTER_BLEND="${TFPP_STAGE_FEATURE_ADAPTER_BLEND}" \
       TFPP_FUSION_ADAPTER_BLEND="${TFPP_FUSION_ADAPTER_BLEND}" \
@@ -317,6 +323,7 @@ while IFS= read -r ROUTE_XML || [[ -n "${ROUTE_XML}" ]]; do
       TFPP_RECORD_CODEC="${TFPP_RECORD_CODEC}" \
       TFPP_RECORD_EVERY_N="${TFPP_RECORD_EVERY_N}" \
       TFPP_RECORD_SCALE="${TFPP_RECORD_SCALE}" \
+      TFPP_OUTPUT_TRACE_PATH="$([[ "${TFPP_OUTPUT_TRACE}" == "1" ]] && printf '%s' "${RUN_DIR}/traces/${mission}.jsonl")" \
       bash "${ADAPTER_ROOT}/scripts/run_tfpp_town13_with_video.sh"
   )
   run_mission_with_watchdog "${log}" "${mission_cmd[@]}"
@@ -360,7 +367,13 @@ if checkpoint.exists():
         if not records and exit_code == 124:
             status = "Failed - Mission wall-time timeout"
             outcome = "FAIL"
-        elif "crash" in status.lower() or entry_status.lower() == "crashed" or exit_code not in (0, 1, 124):
+        elif (
+            "crash" in status.lower()
+            or "couldn't be set up" in status.lower()
+            or "could not be set up" in status.lower()
+            or entry_status.lower() == "crashed"
+            or exit_code not in (0, 1, 124)
+        ):
             outcome = "INVALID"
         elif status in {"Perfect", "Completed"} and score_route >= 99.0 and score_penalty >= 1.0 and num_infractions == 0:
             outcome = "PASS"
