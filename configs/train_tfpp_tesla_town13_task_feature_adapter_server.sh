@@ -36,6 +36,7 @@ export TARGET_INDEX=${TARGET_INDEX:-"$INDEX_DIR/${PROFILE}_index.npz"}
 export OUT=${OUT:-"$WORK_ROOT/train_${PROFILE}_task_feature_adapter"}
 
 export EXPORT_OVERWRITE=${EXPORT_OVERWRITE:-0}
+export SKIP_EXPORT=${SKIP_EXPORT:-0}
 export INDEX_OVERWRITE=${INDEX_OVERWRITE:-0}
 export OVERWRITE=${OVERWRITE:-0}
 export SKIP_INVALID_MOTION=${SKIP_INVALID_MOTION:-1}
@@ -48,6 +49,10 @@ export LIDAR_SIZE=${LIDAR_SIZE:-128}
 export EPOCHS=${EPOCHS:-20}
 export EARLY_STOP_PATIENCE=${EARLY_STOP_PATIENCE:-6}
 export EARLY_STOP_MIN_DELTA=${EARLY_STOP_MIN_DELTA:-0.0}
+export SELECTION_METRIC=${SELECTION_METRIC:-loss}
+export SELECTION_MODE=${SELECTION_MODE:-min}
+export SAVE_EPOCH_CHECKPOINTS=${SAVE_EPOCH_CHECKPOINTS:-0}
+export EPOCH_CHECKPOINT_DIR=${EPOCH_CHECKPOINT_DIR:-epoch_checkpoints}
 export BATCH_SIZE=${BATCH_SIZE:-8}
 export NUM_WORKERS=${NUM_WORKERS:-4}
 export LR=${LR:-2e-5}
@@ -62,6 +67,9 @@ export EXTRINSIC_DROPOUT=${EXTRINSIC_DROPOUT:-0.0}
 export HIDDEN_CHANNELS=${HIDDEN_CHANNELS:-0}
 export BLOCKS=${BLOCKS:-2}
 export DROPOUT=${DROPOUT:-0.0}
+export STAGE_ADAPTER_LAYERS=${STAGE_ADAPTER_LAYERS:-all}
+export STAGE_ADAPTER_MODALITIES=${STAGE_ADAPTER_MODALITIES:-all}
+export FUSION_ADAPTER_ENABLED=${FUSION_ADAPTER_ENABLED:-1}
 export STAGE_FEATURE_ADAPTER_BLEND=${STAGE_FEATURE_ADAPTER_BLEND:-1.0}
 export FUSION_ADAPTER_BLEND=${FUSION_ADAPTER_BLEND:-1.0}
 export INIT_CHECKPOINT=${INIT_CHECKPOINT:-""}
@@ -74,8 +82,16 @@ export LORA_EXCLUDE=${LORA_EXCLUDE:-""}
 export XY_LOSS_WEIGHT=${XY_LOSS_WEIGHT:-0.55}
 export YAW_LOSS_WEIGHT=${YAW_LOSS_WEIGHT:-0.03}
 export SPEED_LOSS_WEIGHT=${SPEED_LOSS_WEIGHT:-0.80}
+export TRAJ_SMOOTH_LOSS_WEIGHT=${TRAJ_SMOOTH_LOSS_WEIGHT:-0.0}
+export SPEED_SMOOTH_LOSS_WEIGHT=${SPEED_SMOOTH_LOSS_WEIGHT:-0.0}
 export STOP_LOSS_WEIGHT=${STOP_LOSS_WEIGHT:-0.08}
 export FEATURE_DRIFT_LOSS_WEIGHT=${FEATURE_DRIFT_LOSS_WEIGHT:-0.10}
+export OUTPUT_PRIOR_XY_LOSS_WEIGHT=${OUTPUT_PRIOR_XY_LOSS_WEIGHT:-0.0}
+export OUTPUT_PRIOR_SPEED_LOSS_WEIGHT=${OUTPUT_PRIOR_SPEED_LOSS_WEIGHT:-0.0}
+export AUX_HIDDEN_DIM=${AUX_HIDDEN_DIM:-256}
+export CONTROL_LOSS_WEIGHT=${CONTROL_LOSS_WEIGHT:-0.0}
+export STOP_STATE_AUX_LOSS_WEIGHT=${STOP_STATE_AUX_LOSS_WEIGHT:-0.0}
+export STOP_REASON_AUX_LOSS_WEIGHT=${STOP_REASON_AUX_LOSS_WEIGHT:-0.0}
 
 export MOVING_SAMPLE_WEIGHT=${MOVING_SAMPLE_WEIGHT:-1.15}
 export STOPPED_SAMPLE_WEIGHT=${STOPPED_SAMPLE_WEIGHT:-1.0}
@@ -88,12 +104,17 @@ export SPEED_FLOOR_TARGET_THRESHOLD=${SPEED_FLOOR_TARGET_THRESHOLD:-2.0}
 export STOP_SPEED_CEILING_LOSS_WEIGHT=${STOP_SPEED_CEILING_LOSS_WEIGHT:-0.35}
 export STOP_SPEED_CEILING_MPS=${STOP_SPEED_CEILING_MPS:-0.5}
 export STOP_SPEED_TARGET_THRESHOLD=${STOP_SPEED_TARGET_THRESHOLD:-0.5}
+export STOP_PROGRESS_CEILING_M=${STOP_PROGRESS_CEILING_M:-1.0}
+export GO_PROGRESS_RATIO=${GO_PROGRESS_RATIO:-0.5}
 export LAUNCH_SAMPLE_WEIGHT=${LAUNCH_SAMPLE_WEIGHT:-1.4}
 export LAUNCH_SPEED_FLOOR_LOSS_WEIGHT=${LAUNCH_SPEED_FLOOR_LOSS_WEIGHT:-0.04}
 export LAUNCH_SPEED_FLOOR_MPS=${LAUNCH_SPEED_FLOOR_MPS:-1.2}
 export RELEASE_SAMPLE_WEIGHT=${RELEASE_SAMPLE_WEIGHT:-1.3}
 export RELEASE_SPEED_FLOOR_LOSS_WEIGHT=${RELEASE_SPEED_FLOOR_LOSS_WEIGHT:-0.04}
 export RELEASE_SPEED_FLOOR_MPS=${RELEASE_SPEED_FLOOR_MPS:-1.2}
+export CONTROLLER_STEER_CLOSE_THRESHOLD=${CONTROLLER_STEER_CLOSE_THRESHOLD:-0.15}
+export CONTROLLER_THROTTLE_CLOSE_THRESHOLD=${CONTROLLER_THROTTLE_CLOSE_THRESHOLD:-0.20}
+export CONTROLLER_GO_THROTTLE_THRESHOLD=${CONTROLLER_GO_THROTTLE_THRESHOLD:-0.05}
 export GRAD_CLIP=${GRAD_CLIP:-1.0}
 
 mkdir -p "$WORK_ROOT" "$VIEW_ROOT" "$INDEX_DIR"
@@ -175,13 +196,21 @@ if [[ "$SKIP_INVALID_MOTION" == "1" || "$SKIP_INVALID_MOTION" == "true" || "$SKI
   EXPORT_ARGS+=(--skip-invalid-motion)
 fi
 
-echo "=== export $PROFILE profile view"
-"$PY" -m teach2drive_adapter.export_paired_profile_view \
-  --input-root "$DATA_ROOT" \
-  --output-root "$TARGET_VIEW" \
-  --profile "$PROFILE" \
-  --require-cameras "$CAMERAS" \
-  "${EXPORT_ARGS[@]}"
+if [[ "$SKIP_EXPORT" == "1" || "$SKIP_EXPORT" == "true" || "$SKIP_EXPORT" == "TRUE" ]]; then
+  if [[ ! -d "$TARGET_VIEW" ]]; then
+    echo "SKIP_EXPORT requested but TARGET_VIEW does not exist: $TARGET_VIEW" >&2
+    exit 1
+  fi
+  echo "=== reuse profile view $TARGET_VIEW"
+else
+  echo "=== export $PROFILE profile view"
+  "$PY" -m teach2drive_adapter.export_paired_profile_view \
+    --input-root "$DATA_ROOT" \
+    --output-root "$TARGET_VIEW" \
+    --profile "$PROFILE" \
+    --require-cameras "$CAMERAS" \
+    "${EXPORT_ARGS[@]}"
+fi
 
 if [[ -f "$TARGET_INDEX" && "$INDEX_OVERWRITE" != "1" ]]; then
   echo "=== reuse index $TARGET_INDEX"
@@ -221,6 +250,12 @@ fi
 if [[ "$DATA_PARALLEL" == "1" || "$DATA_PARALLEL" == "true" || "$DATA_PARALLEL" == "TRUE" ]]; then
   TRAIN_ARGS+=(--data-parallel)
 fi
+if [[ "$SAVE_EPOCH_CHECKPOINTS" == "1" || "$SAVE_EPOCH_CHECKPOINTS" == "true" || "$SAVE_EPOCH_CHECKPOINTS" == "TRUE" ]]; then
+  TRAIN_ARGS+=(--save-epoch-checkpoints)
+fi
+if [[ "$FUSION_ADAPTER_ENABLED" == "0" || "$FUSION_ADAPTER_ENABLED" == "false" || "$FUSION_ADAPTER_ENABLED" == "FALSE" ]]; then
+  TRAIN_ARGS+=(--disable-fusion-adapter)
+fi
 
 echo "=== train target-only task feature adapter"
 PYTHONUNBUFFERED=1 "$PY" -m teach2drive_adapter.train_transfuserpp_task_feature_adapter \
@@ -240,6 +275,8 @@ PYTHONUNBUFFERED=1 "$PY" -m teach2drive_adapter.train_transfuserpp_task_feature_
   --hidden-channels "$HIDDEN_CHANNELS" \
   --blocks "$BLOCKS" \
   --dropout "$DROPOUT" \
+  --stage-adapter-layers "$STAGE_ADAPTER_LAYERS" \
+  --stage-adapter-modalities "$STAGE_ADAPTER_MODALITIES" \
   --stage-feature-adapter-blend "$STAGE_FEATURE_ADAPTER_BLEND" \
   --fusion-adapter-blend "$FUSION_ADAPTER_BLEND" \
   --lora-rank "$LORA_RANK" \
@@ -250,6 +287,9 @@ PYTHONUNBUFFERED=1 "$PY" -m teach2drive_adapter.train_transfuserpp_task_feature_
   --epochs "$EPOCHS" \
   --early-stop-patience "$EARLY_STOP_PATIENCE" \
   --early-stop-min-delta "$EARLY_STOP_MIN_DELTA" \
+  --selection-metric "$SELECTION_METRIC" \
+  --selection-mode "$SELECTION_MODE" \
+  --epoch-checkpoint-dir "$EPOCH_CHECKPOINT_DIR" \
   --batch-size "$BATCH_SIZE" \
   --num-workers "$NUM_WORKERS" \
   --lr "$LR" \
@@ -259,8 +299,16 @@ PYTHONUNBUFFERED=1 "$PY" -m teach2drive_adapter.train_transfuserpp_task_feature_
   --xy-loss-weight "$XY_LOSS_WEIGHT" \
   --yaw-loss-weight "$YAW_LOSS_WEIGHT" \
   --speed-loss-weight "$SPEED_LOSS_WEIGHT" \
+  --traj-smooth-loss-weight "$TRAJ_SMOOTH_LOSS_WEIGHT" \
+  --speed-smooth-loss-weight "$SPEED_SMOOTH_LOSS_WEIGHT" \
   --stop-loss-weight "$STOP_LOSS_WEIGHT" \
   --feature-drift-loss-weight "$FEATURE_DRIFT_LOSS_WEIGHT" \
+  --output-prior-xy-loss-weight "$OUTPUT_PRIOR_XY_LOSS_WEIGHT" \
+  --output-prior-speed-loss-weight "$OUTPUT_PRIOR_SPEED_LOSS_WEIGHT" \
+  --aux-hidden-dim "$AUX_HIDDEN_DIM" \
+  --control-loss-weight "$CONTROL_LOSS_WEIGHT" \
+  --stop-state-aux-loss-weight "$STOP_STATE_AUX_LOSS_WEIGHT" \
+  --stop-reason-aux-loss-weight "$STOP_REASON_AUX_LOSS_WEIGHT" \
   --moving-sample-weight "$MOVING_SAMPLE_WEIGHT" \
   --stopped-sample-weight "$STOPPED_SAMPLE_WEIGHT" \
   --hazard-stop-reasons "$HAZARD_STOP_REASONS" \
@@ -271,12 +319,17 @@ PYTHONUNBUFFERED=1 "$PY" -m teach2drive_adapter.train_transfuserpp_task_feature_
   --stop-speed-ceiling-loss-weight "$STOP_SPEED_CEILING_LOSS_WEIGHT" \
   --stop-speed-ceiling-mps "$STOP_SPEED_CEILING_MPS" \
   --stop-speed-target-threshold "$STOP_SPEED_TARGET_THRESHOLD" \
+  --stop-progress-ceiling-m "$STOP_PROGRESS_CEILING_M" \
+  --go-progress-ratio "$GO_PROGRESS_RATIO" \
   --launch-sample-weight "$LAUNCH_SAMPLE_WEIGHT" \
   --launch-speed-floor-loss-weight "$LAUNCH_SPEED_FLOOR_LOSS_WEIGHT" \
   --launch-speed-floor-mps "$LAUNCH_SPEED_FLOOR_MPS" \
   --release-sample-weight "$RELEASE_SAMPLE_WEIGHT" \
   --release-speed-floor-loss-weight "$RELEASE_SPEED_FLOOR_LOSS_WEIGHT" \
   --release-speed-floor-mps "$RELEASE_SPEED_FLOOR_MPS" \
+  --controller-steer-close-threshold "$CONTROLLER_STEER_CLOSE_THRESHOLD" \
+  --controller-throttle-close-threshold "$CONTROLLER_THROTTLE_CLOSE_THRESHOLD" \
+  --controller-go-throttle-threshold "$CONTROLLER_GO_THROTTLE_THRESHOLD" \
   --grad-clip "$GRAD_CLIP" \
   "${TRAIN_ARGS[@]}" \
   2>&1 | tee "$OUT/train.log"

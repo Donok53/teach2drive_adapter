@@ -38,6 +38,22 @@ def _camera_list(raw: str) -> list[str]:
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
+def _parse_stage_adapter_layers(raw: str | None) -> tuple[int, ...] | None:
+    value = (raw or "all").strip().lower()
+    if value in {"", "all", "*"}:
+        return None
+    if value.startswith("early:"):
+        count = int(value.split(":", 1)[1])
+        return tuple(range(max(0, count)))
+    layers = []
+    for item in value.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        layers.append(int(item))
+    return tuple(sorted(set(layers)))
+
+
 def _hazard_reason_mask(stop_reason: torch.Tensor, names: str) -> torch.Tensor:
     ids = []
     for name in names.split(","):
@@ -52,6 +68,115 @@ def _hazard_reason_mask(stop_reason: torch.Tensor, names: str) -> torch.Tensor:
     return mask.reshape(-1).bool()
 
 
+def _reason_mask(stop_reason: torch.Tensor, stop_reason_mask: torch.Tensor, name: str) -> torch.Tensor:
+    if name not in STOP_REASON_NAMES:
+        return torch.zeros_like(stop_reason.reshape(-1), dtype=torch.bool)
+    active = _per_sample_vector(stop_reason_mask, int(stop_reason.reshape(-1).numel())) > 0.5
+    return (stop_reason.reshape(-1) == int(STOP_REASON_NAMES.index(name))) & active
+
+
+def _count_pair(metrics: dict[str, torch.Tensor], name: str, correct: torch.Tensor, active: torch.Tensor) -> None:
+    active_f = active.reshape(-1).to(dtype=torch.float32)
+    correct_f = correct.reshape(-1).to(dtype=torch.float32) * active_f
+    metrics[f"{name}_num"] = correct_f.sum()
+    metrics[f"{name}_den"] = active_f.sum()
+
+
+def _miss_rate(metrics: dict[str, float], name: str, weight: float) -> float:
+    count = float(metrics.get(f"{name}_count", 0.0))
+    if count <= 0.0:
+        return 0.0
+    return float(weight) * max(0.0, 1.0 - float(metrics.get(name, 0.0)))
+
+
+def _controller_proxy_losses(
+    pred_traj: torch.Tensor,
+    pred_speed: torch.Tensor,
+    pred_stop_logit: torch.Tensor,
+    scalar: torch.Tensor,
+    control_target: torch.Tensor,
+    control_mask: torch.Tensor,
+    effective_weight: torch.Tensor,
+    args,
+) -> dict[str, torch.Tensor]:
+    """Approximate the downstream TF++ controller and compare with expert controls."""
+
+    device = pred_traj.device
+    zero = torch.zeros((), dtype=torch.float32, device=device)
+    metrics: dict[str, torch.Tensor] = {
+        "controller_proxy": zero,
+        "plan_steer_error": zero,
+        "plan_throttle_error": zero,
+        "plan_brake_error": zero,
+    }
+    for name in ("plan_brake_recall", "plan_go_recall", "plan_steer_close", "plan_throttle_close"):
+        metrics[f"{name}_num"] = zero
+        metrics[f"{name}_den"] = zero
+
+    if control_target.numel() == 0 or control_target.ndim < 2 or control_target.shape[1] < 3:
+        return metrics
+
+    batch_size = int(pred_traj.shape[0])
+    control_active_f = _per_sample_vector(control_mask, batch_size)
+    control_active = control_active_f > 0.5
+    if not bool(control_active.any()):
+        return metrics
+
+    expert_steer = control_target[:, 0].clamp(-1.0, 1.0)
+    expert_throttle = control_target[:, 1].clamp(0.0, 1.0)
+    expert_brake = control_target[:, 2].clamp(0.0, 1.0)
+
+    waypoint_count = int(pred_traj.shape[1])
+    aim_idx = min(max(waypoint_count - 1, 0), 3)
+    aim = pred_traj[:, aim_idx, :2]
+    pred_steer = torch.atan2(aim[:, 1], torch.clamp(aim[:, 0], min=1e-3)) / (0.5 * torch.pi)
+    pred_steer = pred_steer.clamp(-1.0, 1.0)
+
+    pred_speed_nonnegative = pred_speed.clamp_min(0.0)
+    speed_from_head = pred_speed_nonnegative.amax(dim=1)
+    if waypoint_count >= 2:
+        one_idx = min(max(waypoint_count - 1, 1), 3)
+        half_idx = max(0, one_idx // 2)
+        plan_delta = pred_traj[:, one_idx, :2] - pred_traj[:, half_idx, :2]
+        speed_from_plan = torch.linalg.norm(plan_delta, dim=1) * 2.0
+    else:
+        speed_from_plan = speed_from_head
+    desired_speed = 0.5 * speed_from_head + 0.5 * speed_from_plan
+    current_speed = scalar[:, 0].abs() if scalar.shape[1] else torch.zeros_like(desired_speed)
+
+    pred_brake_bool = (
+        (pred_stop_logit >= 0.0)
+        | (speed_from_head <= float(args.stop_speed_ceiling_mps))
+        | (desired_speed <= float(args.stop_speed_ceiling_mps))
+    )
+    pred_brake = pred_brake_bool.to(dtype=torch.float32)
+    pred_throttle = ((desired_speed - current_speed) / max(float(args.speed_floor_mps), 1e-3)).clamp(0.0, 1.0)
+    pred_throttle = pred_throttle * (1.0 - pred_brake)
+
+    active_weight = effective_weight * control_active_f
+    steer_raw = nn.functional.smooth_l1_loss(pred_steer, expert_steer, reduction="none")
+    throttle_raw = nn.functional.smooth_l1_loss(pred_throttle, expert_throttle, reduction="none")
+    brake_raw = nn.functional.smooth_l1_loss(pred_brake, expert_brake, reduction="none")
+    metrics["plan_steer_error"] = _weighted_mean(steer_raw, active_weight)
+    metrics["plan_throttle_error"] = _weighted_mean(throttle_raw, active_weight)
+    metrics["plan_brake_error"] = _weighted_mean(brake_raw, active_weight)
+    metrics["controller_proxy"] = (
+        0.75 * metrics["plan_steer_error"]
+        + 1.00 * metrics["plan_throttle_error"]
+        + 2.00 * metrics["plan_brake_error"]
+    )
+
+    expert_brake_active = control_active & (expert_brake >= 0.5)
+    expert_go_active = control_active & (expert_brake < 0.5) & (expert_throttle >= float(args.controller_go_throttle_threshold))
+    steer_close = (pred_steer - expert_steer).abs() <= float(args.controller_steer_close_threshold)
+    throttle_close = (pred_throttle - expert_throttle).abs() <= float(args.controller_throttle_close_threshold)
+    _count_pair(metrics, "plan_brake_recall", pred_brake_bool, expert_brake_active)
+    _count_pair(metrics, "plan_go_recall", ~pred_brake_bool & (pred_throttle >= float(args.controller_go_throttle_threshold)), expert_go_active)
+    _count_pair(metrics, "plan_steer_close", steer_close, control_active)
+    _count_pair(metrics, "plan_throttle_close", throttle_close, control_active)
+    return metrics
+
+
 class _BackboneTaskPatch:
     """Insert a trainable feature-then-fusion adapter inside one TF++ backbone."""
 
@@ -63,6 +188,9 @@ class _BackboneTaskPatch:
         fused_feature_shape: tuple[int, int, int],
         stage_blend: float,
         fusion_blend: float,
+        stage_adapter_layers: tuple[int, ...] | None = None,
+        stage_adapter_modalities: str = "all",
+        fusion_adapter_enabled: bool = True,
     ) -> None:
         self.backbone = backbone
         self.adapter = adapter
@@ -70,13 +198,19 @@ class _BackboneTaskPatch:
         self.fused_feature_shape = fused_feature_shape
         self.stage_blend = float(stage_blend)
         self.fusion_blend = float(fusion_blend)
+        self.stage_adapter_layers = None if stage_adapter_layers is None else tuple(int(v) for v in stage_adapter_layers)
+        self.stage_adapter_modalities = str(stage_adapter_modalities)
+        self.fusion_adapter_enabled = bool(fusion_adapter_enabled)
         self.original_fuse_features = backbone.fuse_features
         self.original_forward = backbone.forward
+        self.enabled = True
         self.records: list[torch.Tensor] = []
+        self.last_fused: torch.Tensor | None = None
         self._install()
 
     def clear(self) -> None:
         self.records.clear()
+        self.last_fused = None
 
     def drift_loss(self, device: torch.device) -> torch.Tensor:
         if not self.records:
@@ -95,7 +229,15 @@ class _BackboneTaskPatch:
         patch = self
 
         def adapted_fuse_features(image_features, lidar_features, layer_idx):
+            if not patch.enabled:
+                return patch.original_fuse_features(image_features, lidar_features, layer_idx)
+
             idx = int(layer_idx)
+            if patch.stage_adapter_layers is not None and idx not in patch.stage_adapter_layers:
+                return patch.original_fuse_features(image_features, lidar_features, layer_idx)
+            if patch.stage_adapter_modalities == "none":
+                return patch.original_fuse_features(image_features, lidar_features, layer_idx)
+
             image_embd_layer = backbone.avgpool_img(image_features)
             lidar_embd_layer = backbone.avgpool_lidar(lidar_features)
             lidar_embd_layer = backbone.lidar_channel_to_img[idx](lidar_embd_layer)
@@ -113,8 +255,14 @@ class _BackboneTaskPatch:
                 )
 
             adapted_image, adapted_lidar = patch.adapter.adapt_layer(idx, image_embd_layer.float(), lidar_embd_layer.float())
-            patch._record(adapted_image, image_embd_layer)
-            patch._record(adapted_lidar, lidar_embd_layer)
+            if patch.stage_adapter_modalities in {"all", "camera"}:
+                patch._record(adapted_image, image_embd_layer)
+            else:
+                adapted_image = image_embd_layer.float()
+            if patch.stage_adapter_modalities in {"all", "lidar"}:
+                patch._record(adapted_lidar, lidar_embd_layer)
+            else:
+                adapted_lidar = lidar_embd_layer.float()
             adapted_image = adapted_image.to(dtype=image_embd_layer.dtype)
             adapted_lidar = adapted_lidar.to(dtype=lidar_embd_layer.dtype)
             if patch.stage_blend < 1.0:
@@ -147,9 +295,14 @@ class _BackboneTaskPatch:
 
         def adapted_forward(*args, **kwargs):
             output = patch.original_forward(*args, **kwargs)
+            if not patch.enabled:
+                return output
             if not isinstance(output, (tuple, list)) or len(output) < 2:
                 return output
             fused = output[1]
+            if not patch.fusion_adapter_enabled:
+                patch.last_fused = fused
+                return output
             got = tuple(int(v) for v in fused.shape[1:])
             if got != patch.fused_feature_shape:
                 raise ValueError(f"fused feature shape mismatch: {got} != {patch.fused_feature_shape}")
@@ -158,6 +311,7 @@ class _BackboneTaskPatch:
             adapted = adapted.to(dtype=fused.dtype)
             if patch.fusion_blend < 1.0:
                 adapted = fused + patch.fusion_blend * (adapted - fused)
+            patch.last_fused = adapted
             if isinstance(output, tuple):
                 return (output[0], adapted, *output[2:])
             out = list(output)
@@ -166,6 +320,21 @@ class _BackboneTaskPatch:
 
         backbone.fuse_features = adapted_fuse_features
         backbone.forward = adapted_forward
+
+
+class _AuxHead(nn.Module):
+    def __init__(self, input_dim: int, output_dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        hidden = int(hidden_dim) if int(hidden_dim) > 0 else max(64, int(input_dim) // 2)
+        self.net = nn.Sequential(
+            nn.LayerNorm(int(input_dim)),
+            nn.Linear(int(input_dim), hidden),
+            nn.GELU(),
+            nn.Linear(hidden, int(output_dim)),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
 
 
 class _TaskAdapterForward(nn.Module):
@@ -183,6 +352,13 @@ class _TaskAdapterForward(nn.Module):
         fused_feature_shape: tuple[int, int, int],
         stage_blend: float,
         fusion_blend: float,
+        stage_adapter_layers: tuple[int, ...] | None = None,
+        stage_adapter_modalities: str = "all",
+        fusion_adapter_enabled: bool = True,
+        aux_hidden_dim: int = 256,
+        use_stop_state_aux: bool = False,
+        use_stop_reason_aux: bool = False,
+        use_control_aux: bool = False,
     ) -> None:
         super().__init__()
         self.net = net
@@ -195,11 +371,21 @@ class _TaskAdapterForward(nn.Module):
         self.fused_feature_shape = fused_feature_shape
         self.stage_blend = float(stage_blend)
         self.fusion_blend = float(fusion_blend)
+        self.stage_adapter_layers = stage_adapter_layers
+        self.stage_adapter_modalities = str(stage_adapter_modalities)
+        self.fusion_adapter_enabled = bool(fusion_adapter_enabled)
         self._patch: _BackboneTaskPatch | None = None
+        fused_channels = int(fused_feature_shape[0])
+        self.stop_state_head = _AuxHead(fused_channels, 4, int(aux_hidden_dim)) if use_stop_state_aux else None
+        self.stop_reason_head = _AuxHead(fused_channels, 8, int(aux_hidden_dim)) if use_stop_reason_aux else None
+        self.control_head = _AuxHead(fused_channels, 3, int(aux_hidden_dim)) if use_control_aux else None
 
     def set_runtime_mode(self, train: bool) -> None:
         self.net.eval()
         self.adapter.train(train)
+        for head in (self.stop_state_head, self.stop_reason_head, self.control_head):
+            if head is not None:
+                head.train(train)
         set_lora_train_mode(self.net, train)
         if train:
             for module in self.net.modules():
@@ -215,6 +401,9 @@ class _TaskAdapterForward(nn.Module):
                 self.fused_feature_shape,
                 stage_blend=self.stage_blend,
                 fusion_blend=self.fusion_blend,
+                stage_adapter_layers=self.stage_adapter_layers,
+                stage_adapter_modalities=self.stage_adapter_modalities,
+                fusion_adapter_enabled=self.fusion_adapter_enabled,
             )
         return self._patch
 
@@ -223,6 +412,26 @@ class _TaskAdapterForward(nn.Module):
             self._patch.restore()
             self._patch = None
 
+    def aux_state_dict(self) -> dict[str, dict[str, torch.Tensor]]:
+        state: dict[str, dict[str, torch.Tensor]] = {}
+        if self.stop_state_head is not None:
+            state["stop_state_head"] = self.stop_state_head.state_dict()
+        if self.stop_reason_head is not None:
+            state["stop_reason_head"] = self.stop_reason_head.state_dict()
+        if self.control_head is not None:
+            state["control_head"] = self.control_head.state_dict()
+        return state
+
+    @staticmethod
+    def _pool_aux_feature(fused: torch.Tensor) -> torch.Tensor:
+        if fused.ndim == 4:
+            return fused.mean(dim=(2, 3))
+        if fused.ndim == 3:
+            return fused.mean(dim=2)
+        if fused.ndim == 2:
+            return fused
+        return fused.reshape(fused.shape[0], -1)
+
     def forward(
         self,
         scalar: torch.Tensor,
@@ -230,9 +439,8 @@ class _TaskAdapterForward(nn.Module):
         lidar: torch.Tensor,
         target_dim: int,
         speed_dim: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
         patch = self._ensure_patch()
-        patch.clear()
         inputs = prepare_transfuserpp_inputs(
             scalar=scalar,
             camera=camera,
@@ -242,6 +450,22 @@ class _TaskAdapterForward(nn.Module):
             command_mode=self.command_mode,
             tfpp_camera=self.tfpp_camera,
         )
+
+        patch.enabled = False
+        try:
+            with torch.no_grad():
+                prior_outputs = self.net(**inputs)
+                prior_target = base_target_from_checkpoint(
+                    pred_checkpoint=prior_outputs[2],
+                    pred_target_speed=prior_outputs[1],
+                    scalar=scalar,
+                    config=self.config,
+                    target_dim=int(target_dim),
+                    speed_dim=int(speed_dim),
+                ).detach()
+        finally:
+            patch.enabled = True
+        patch.clear()
         outputs = self.net(**inputs)
         pred_target = base_target_from_checkpoint(
             pred_checkpoint=outputs[2],
@@ -251,7 +475,18 @@ class _TaskAdapterForward(nn.Module):
             target_dim=int(target_dim),
             speed_dim=int(speed_dim),
         )
-        return pred_target, patch.drift_loss(scalar.device).reshape(1)
+        aux: dict[str, torch.Tensor] = {}
+        if patch.last_fused is not None and (
+            self.stop_state_head is not None or self.stop_reason_head is not None or self.control_head is not None
+        ):
+            aux_feature = self._pool_aux_feature(patch.last_fused.float())
+            if self.stop_state_head is not None:
+                aux["stop_state"] = self.stop_state_head(aux_feature)
+            if self.stop_reason_head is not None:
+                aux["stop_reason"] = self.stop_reason_head(aux_feature)
+            if self.control_head is not None:
+                aux["control"] = self.control_head(aux_feature)
+        return pred_target, patch.drift_loss(scalar.device).reshape(1), prior_target, aux
 
 
 def _infer_feature_shapes(net: nn.Module, config, loader: DataLoader, cameras: list[str], args, device: torch.device):
@@ -287,11 +522,22 @@ def _infer_feature_shapes(net: nn.Module, config, loader: DataLoader, cameras: l
         restore()
 
 
-def _losses(pred: torch.Tensor, batch: Dict[str, torch.Tensor], drift_loss: torch.Tensor, device: torch.device, args):
+def _losses(
+    pred: torch.Tensor,
+    batch: Dict[str, torch.Tensor],
+    drift_loss: torch.Tensor,
+    prior: torch.Tensor,
+    aux: dict[str, torch.Tensor],
+    device: torch.device,
+    args,
+):
     target = batch["target"].to(device, non_blocking=True)
     scalar = batch["scalar"].to(device, non_blocking=True)
     stop_state = batch["stop_state"].to(device, non_blocking=True)
     stop_reason = batch["stop_reason"].to(device, non_blocking=True)
+    stop_reason_mask = batch["stop_reason_mask"].to(device, non_blocking=True)
+    control_target = batch["control_target"].to(device, non_blocking=True)
+    control_mask = batch["control_mask"].to(device, non_blocking=True)
     weight = batch["sample_weight"].to(device, non_blocking=True)
 
     speed_dim = int(args.speed_dim)
@@ -300,6 +546,8 @@ def _losses(pred: torch.Tensor, batch: Dict[str, torch.Tensor], drift_loss: torc
     target_traj = target[:, :traj_dim].reshape(target.shape[0], -1, 3)
     pred_speed = pred[:, traj_dim : traj_dim + speed_dim]
     target_speed = target[:, traj_dim : traj_dim + speed_dim]
+    prior_traj = prior[:, :traj_dim].reshape(prior.shape[0], -1, 3)
+    prior_speed_target = prior[:, traj_dim : traj_dim + speed_dim]
     stop_target = target[:, -1:].clamp(0.0, 1.0)
 
     moving = _moving_mask(scalar, target, speed_dim, float(args.moving_speed_threshold))
@@ -341,6 +589,24 @@ def _losses(pred: torch.Tensor, batch: Dict[str, torch.Tensor], drift_loss: torc
         torch.mean(nn.functional.smooth_l1_loss(pred_speed, target_speed, reduction="none"), dim=1),
         effective_weight,
     )
+    if pred_traj.shape[1] >= 3:
+        pred_xy_accel = pred_traj[:, 2:, :2] - 2.0 * pred_traj[:, 1:-1, :2] + pred_traj[:, :-2, :2]
+        target_xy_accel = target_traj[:, 2:, :2] - 2.0 * target_traj[:, 1:-1, :2] + target_traj[:, :-2, :2]
+        traj_smooth = _weighted_mean(
+            torch.mean(nn.functional.smooth_l1_loss(pred_xy_accel, target_xy_accel, reduction="none"), dim=(1, 2)),
+            effective_weight,
+        )
+    else:
+        traj_smooth = torch.zeros((), dtype=torch.float32, device=device)
+    if pred_speed.shape[1] >= 2:
+        pred_speed_delta = pred_speed[:, 1:] - pred_speed[:, :-1]
+        target_speed_delta = target_speed[:, 1:] - target_speed[:, :-1]
+        speed_smooth = _weighted_mean(
+            torch.mean(nn.functional.smooth_l1_loss(pred_speed_delta, target_speed_delta, reduction="none"), dim=1),
+            effective_weight,
+        )
+    else:
+        speed_smooth = torch.zeros((), dtype=torch.float32, device=device)
     target_go = _target_speed_mask(target_speed, float(args.speed_floor_target_threshold))
     target_stop = ~_target_speed_mask(target_speed, float(args.stop_speed_target_threshold))
     speed_floor = _weighted_mean(
@@ -359,35 +625,158 @@ def _losses(pred: torch.Tensor, batch: Dict[str, torch.Tensor], drift_loss: torc
         torch.relu(pred_speed - float(args.stop_speed_ceiling_mps)).mean(dim=1) * target_stop.to(dtype=pred_speed.dtype),
         effective_weight,
     )
+    pred_speed_max = pred_speed.clamp_min(0.0).amax(dim=1)
+    pred_stop_logit = pred[:, -1]
+    stop_active = target_stop.reshape(-1).bool()
+    go_active = target_go.reshape(-1).bool()
+    launch_active = launch.reshape(-1).bool()
+    release_active = release.reshape(-1).bool()
+    hazard_active = hazard.reshape(-1).bool()
+    pred_stop_by_speed = pred_speed_max <= float(args.stop_speed_ceiling_mps)
+    pred_go_by_speed = pred_speed_max >= float(args.speed_floor_mps)
+    pred_launch_by_speed = pred_speed_max >= float(args.launch_speed_floor_mps)
+    pred_release_by_speed = pred_speed_max >= float(args.release_speed_floor_mps)
+
+    stop_target_label = stop_target.reshape(-1) >= 0.5
+    pred_stop_by_logit = pred_stop_logit >= 0.0
+    stop_logit_acc_raw = pred_stop_by_logit == stop_target_label
+
+    target_final_xy = target_traj[:, -1, :2]
+    pred_final_xy = pred_traj[:, -1, :2]
+    target_progress = torch.linalg.norm(target_final_xy, dim=1)
+    pred_displacement = torch.linalg.norm(pred_final_xy, dim=1)
+    unit_target = target_final_xy / torch.clamp(target_progress[:, None], min=1e-6)
+    pred_progress = torch.sum(pred_final_xy * unit_target, dim=1)
+    pred_lateral = pred_final_xy - pred_progress[:, None] * unit_target
+    lateral_error_raw = torch.linalg.norm(pred_lateral, dim=1)
+    lateral_error = _weighted_mean(lateral_error_raw, effective_weight)
+    progress_error_raw = nn.functional.smooth_l1_loss(pred_progress, target_progress, reduction="none")
+    progress_error = _weighted_mean(progress_error_raw, effective_weight)
+    go_progress_ok = pred_progress >= (target_progress * float(args.go_progress_ratio))
+    stop_progress_ok = pred_displacement <= float(args.stop_progress_ceiling_m)
+    hazard_stop_ceiling = _weighted_mean(
+        torch.relu(pred_speed - float(args.stop_speed_ceiling_mps)).mean(dim=1) * hazard_active.to(dtype=pred_speed.dtype),
+        effective_weight,
+    )
+    hazard_progress = _weighted_mean(
+        torch.relu(pred_displacement - float(args.stop_progress_ceiling_m)) * hazard_active.to(dtype=pred_speed.dtype),
+        effective_weight,
+    )
+    behavior_proxy = (
+        stop_ceiling
+        + speed_floor
+        + launch_floor
+        + release_floor
+        + hazard_stop_ceiling
+        + 0.25 * progress_error
+        + 0.25 * hazard_progress
+    )
     stop = _weighted_mean(nn.functional.binary_cross_entropy_with_logits(pred[:, -1:], stop_target, reduction="none"), effective_weight)
     drift = drift_loss.reshape(-1).mean().to(device=device, dtype=torch.float32)
+    prior_xy = _weighted_mean(
+        torch.mean(nn.functional.smooth_l1_loss(pred_traj[..., :2], prior_traj[..., :2], reduction="none"), dim=(1, 2)),
+        effective_weight,
+    )
+    prior_speed = _weighted_mean(
+        torch.mean(nn.functional.smooth_l1_loss(pred_speed, prior_speed_target, reduction="none"), dim=1),
+        effective_weight,
+    )
+    controller_metrics = _controller_proxy_losses(
+        pred_traj=pred_traj,
+        pred_speed=pred_speed,
+        pred_stop_logit=pred_stop_logit,
+        scalar=scalar,
+        control_target=control_target,
+        control_mask=control_mask,
+        effective_weight=effective_weight,
+        args=args,
+    )
+    zero = torch.zeros((), dtype=torch.float32, device=device)
+    control = zero
+    if "control" in aux and control_target.numel() > 0:
+        control_raw = torch.mean(nn.functional.smooth_l1_loss(aux["control"], control_target, reduction="none"), dim=1)
+        control_active = _per_sample_vector(control_mask, int(control_raw.numel())) * effective_weight
+        control = torch.sum(control_raw * control_active) / torch.clamp(torch.sum(control_active), min=1e-6)
+
+    stop_state_aux = zero
+    if "stop_state" in aux:
+        stop_state_aux = _weighted_mean(nn.functional.cross_entropy(aux["stop_state"], stop_state.reshape(-1), reduction="none"), effective_weight)
+
+    stop_reason_aux = zero
+    if "stop_reason" in aux:
+        reason_raw = nn.functional.cross_entropy(aux["stop_reason"], stop_reason.reshape(-1), reduction="none")
+        reason_active = _per_sample_vector(stop_reason_mask, int(reason_raw.numel())) * effective_weight
+        stop_reason_aux = torch.sum(reason_raw * reason_active) / torch.clamp(torch.sum(reason_active), min=1e-6)
+
     total = (
         float(args.xy_loss_weight) * xy
         + float(args.yaw_loss_weight) * yaw
         + float(args.speed_loss_weight) * speed
+        + float(args.traj_smooth_loss_weight) * traj_smooth
+        + float(args.speed_smooth_loss_weight) * speed_smooth
         + float(args.speed_floor_loss_weight) * speed_floor
         + float(args.launch_speed_floor_loss_weight) * launch_floor
         + float(args.release_speed_floor_loss_weight) * release_floor
         + float(args.stop_speed_ceiling_loss_weight) * stop_ceiling
         + float(args.stop_loss_weight) * stop
         + float(args.feature_drift_loss_weight) * drift
+        + float(args.output_prior_xy_loss_weight) * prior_xy
+        + float(args.output_prior_speed_loss_weight) * prior_speed
+        + float(args.control_loss_weight) * control
+        + float(args.stop_state_aux_loss_weight) * stop_state_aux
+        + float(args.stop_reason_aux_loss_weight) * stop_reason_aux
     )
-    return {
+    metrics = {
         "loss": total,
         "xy": xy,
         "yaw": yaw,
         "speed": speed,
+        "traj_smooth": traj_smooth,
+        "speed_smooth": speed_smooth,
         "speed_floor": speed_floor,
         "launch_floor": launch_floor,
         "release_floor": release_floor,
         "stop_ceiling": stop_ceiling,
+        "hazard_stop_ceiling": hazard_stop_ceiling,
+        "lateral_error": lateral_error,
+        "progress_error": progress_error,
+        "hazard_progress": hazard_progress,
+        "behavior_proxy": behavior_proxy,
         "stop": stop,
         "drift": drift,
+        "prior_xy": prior_xy,
+        "prior_speed": prior_speed,
+        "controller_proxy": controller_metrics["controller_proxy"],
+        "plan_steer_error": controller_metrics["plan_steer_error"],
+        "plan_throttle_error": controller_metrics["plan_throttle_error"],
+        "plan_brake_error": controller_metrics["plan_brake_error"],
+        "control": control,
+        "stop_state_aux": stop_state_aux,
+        "stop_reason_aux": stop_reason_aux,
         "moving_ratio": moving.float().mean(),
         "hazard_ratio": hazard.float().mean(),
         "launch_ratio": launch.float().mean(),
         "release_ratio": release.float().mean(),
     }
+    _count_pair(metrics, "stop_hold_recall", pred_stop_by_speed, stop_active)
+    _count_pair(metrics, "go_recall", pred_go_by_speed, go_active)
+    _count_pair(metrics, "hazard_hold_recall", pred_stop_by_speed, hazard_active)
+    _count_pair(metrics, "launch_go_recall", pred_launch_by_speed, launch_active)
+    _count_pair(metrics, "release_go_recall", pred_release_by_speed, release_active)
+    _count_pair(metrics, "stop_logit_recall", pred_stop_by_logit, stop_target_label)
+    _count_pair(metrics, "stop_logit_go_recall", ~pred_stop_by_logit, ~stop_target_label)
+    _count_pair(metrics, "stop_logit_acc", stop_logit_acc_raw, torch.ones_like(stop_target_label, dtype=torch.bool))
+    _count_pair(metrics, "go_progress_recall", go_progress_ok, go_active)
+    _count_pair(metrics, "stop_progress_hold", stop_progress_ok, stop_active)
+    _count_pair(metrics, "hazard_progress_hold", stop_progress_ok, hazard_active)
+    for reason_name in ("traffic_light", "stop_sign", "front_vehicle", "junction_yield"):
+        reason_active = _reason_mask(stop_reason, stop_reason_mask, reason_name).to(device=device)
+        metric_name = reason_name.replace("_", "")
+        _count_pair(metrics, f"{metric_name}_hold_recall", pred_stop_by_speed, reason_active)
+    for name in ("plan_brake_recall", "plan_go_recall", "plan_steer_close", "plan_throttle_close"):
+        metrics[f"{name}_num"] = controller_metrics[f"{name}_num"]
+        metrics[f"{name}_den"] = controller_metrics[f"{name}_den"]
+    return metrics
 
 
 def _set_frozen_tfpp_runtime_mode(net: nn.Module, train: bool) -> None:
@@ -414,18 +803,58 @@ def _run_epoch(model, loader, optimizer, device, args, train: bool, epoch: int):
         "xy",
         "yaw",
         "speed",
+        "traj_smooth",
+        "speed_smooth",
         "speed_floor",
         "launch_floor",
         "release_floor",
         "stop_ceiling",
+        "hazard_stop_ceiling",
+        "lateral_error",
+        "progress_error",
+        "hazard_progress",
+        "behavior_proxy",
         "stop",
         "drift",
+        "prior_xy",
+        "prior_speed",
+        "controller_proxy",
+        "plan_steer_error",
+        "plan_throttle_error",
+        "plan_brake_error",
+        "control",
+        "stop_state_aux",
+        "stop_reason_aux",
         "moving_ratio",
         "hazard_ratio",
         "launch_ratio",
         "release_ratio",
     )
+    rate_metric_names = (
+        "stop_hold_recall",
+        "go_recall",
+        "hazard_hold_recall",
+        "launch_go_recall",
+        "release_go_recall",
+        "stop_logit_recall",
+        "stop_logit_go_recall",
+        "stop_logit_acc",
+        "go_progress_recall",
+        "stop_progress_hold",
+        "hazard_progress_hold",
+        "trafficlight_hold_recall",
+        "stopsign_hold_recall",
+        "frontvehicle_hold_recall",
+        "junctionyield_hold_recall",
+        "plan_brake_recall",
+        "plan_go_recall",
+        "plan_steer_close",
+        "plan_throttle_close",
+    )
     totals = {name: 0.0 for name in metric_names}
+    for name in rate_metric_names:
+        totals[f"{name}_num"] = 0.0
+        totals[f"{name}_den"] = 0.0
     totals["samples"] = 0
     start = time.time()
     for step, batch in enumerate(loader, start=1):
@@ -433,14 +862,14 @@ def _run_epoch(model, loader, optimizer, device, args, train: bool, epoch: int):
         camera = batch["camera"].to(device, non_blocking=True)
         lidar = batch["lidar"].to(device, non_blocking=True)
         with torch.set_grad_enabled(train):
-            pred_target, drift_loss = model(
+            pred_target, drift_loss, prior_target, aux = model(
                 scalar,
                 camera,
                 lidar,
                 target_dim=batch["target"].shape[1],
                 speed_dim=int(args.speed_dim),
             )
-            losses = _losses(pred_target, batch, drift_loss, device, args)
+            losses = _losses(pred_target, batch, drift_loss, prior_target, aux, device, args)
             if train:
                 optimizer.zero_grad(set_to_none=True)
                 losses["loss"].backward()
@@ -453,6 +882,9 @@ def _run_epoch(model, loader, optimizer, device, args, train: bool, epoch: int):
         batch_size = int(scalar.shape[0])
         for name in metric_names:
             totals[name] += float(losses[name].detach().cpu()) * batch_size
+        for name in rate_metric_names:
+            totals[f"{name}_num"] += float(losses[f"{name}_num"].detach().cpu())
+            totals[f"{name}_den"] += float(losses[f"{name}_den"].detach().cpu())
         totals["samples"] += batch_size
         if train and int(args.step_log_every) > 0 and (step == 1 or step % int(args.step_log_every) == 0):
             samples = max(int(totals["samples"]), 1)
@@ -460,13 +892,49 @@ def _run_epoch(model, loader, optimizer, device, args, train: bool, epoch: int):
             print(
                 f"step={step:05d}/{len(loader):05d} loss={totals['loss']/samples:.6f} "
                 f"xy={totals['xy']/samples:.6f} speed={totals['speed']/samples:.6f} "
+                f"smooth={totals['traj_smooth']/samples:.6f}/{totals['speed_smooth']/samples:.6f} "
                 f"stopceil={totals['stop_ceiling']/samples:.6f} stop={totals['stop']/samples:.6f} "
+                f"risk={totals['behavior_proxy']/samples:.6f} lane={totals['lateral_error']/samples:.6f} "
+                f"ctrl={totals['controller_proxy']/samples:.6f} "
+                f"plan={totals['plan_steer_error']/samples:.6f}/{totals['plan_throttle_error']/samples:.6f}/{totals['plan_brake_error']/samples:.6f} "
+                f"prior={totals['prior_xy']/samples:.6f}/{totals['prior_speed']/samples:.6f} "
+                f"aux={totals['control']/samples:.6f}/{totals['stop_state_aux']/samples:.6f}/{totals['stop_reason_aux']/samples:.6f} "
                 f"drift={totals['drift']/samples:.6f} moving={totals['moving_ratio']/samples:.3f} "
                 f"samples/s={samples/elapsed:.1f}",
                 flush=True,
             )
     samples = max(int(totals.pop("samples")), 1)
-    return {name: value / samples for name, value in totals.items()}
+    result = {name: totals[name] / samples for name in metric_names}
+    for name in rate_metric_names:
+        result[name] = totals[f"{name}_num"] / max(totals[f"{name}_den"], 1.0)
+        result[f"{name}_count"] = totals[f"{name}_den"]
+    result["closed_loop_proxy"] = (
+        0.35 * result["behavior_proxy"]
+        + 0.75 * result["lateral_error"]
+        + 0.20 * result["progress_error"]
+        + _miss_rate(result, "stop_hold_recall", 2.0)
+        + _miss_rate(result, "go_recall", 0.5)
+        + _miss_rate(result, "hazard_hold_recall", 3.0)
+        + _miss_rate(result, "launch_go_recall", 1.0)
+        + _miss_rate(result, "release_go_recall", 1.0)
+        + _miss_rate(result, "go_progress_recall", 0.5)
+        + _miss_rate(result, "stop_progress_hold", 2.0)
+        + _miss_rate(result, "hazard_progress_hold", 3.0)
+        + _miss_rate(result, "trafficlight_hold_recall", 2.0)
+        + _miss_rate(result, "stopsign_hold_recall", 1.0)
+    )
+    result["controller_closed_loop_proxy"] = (
+        result["closed_loop_proxy"]
+        + 2.00 * result["controller_proxy"]
+        + 0.75 * result["plan_steer_error"]
+        + 0.50 * result["plan_throttle_error"]
+        + 2.00 * result["plan_brake_error"]
+        + _miss_rate(result, "plan_brake_recall", 3.0)
+        + _miss_rate(result, "plan_go_recall", 1.5)
+        + _miss_rate(result, "plan_steer_close", 1.0)
+        + _miss_rate(result, "plan_throttle_close", 1.0)
+    )
+    return result
 
 
 def train(args: argparse.Namespace) -> None:
@@ -538,6 +1006,8 @@ def train(args: argparse.Namespace) -> None:
         drop_last=False,
     )
     stage_feature_shapes, fused_feature_shape = _infer_feature_shapes(net, config, probe_loader, cameras, args, device)
+    stage_adapter_layers = _parse_stage_adapter_layers(args.stage_adapter_layers)
+    fusion_adapter_enabled = not bool(args.disable_fusion_adapter)
     extrinsic_vector = build_extrinsic_vector(args.source_profile)
     if args.extrinsic_aware:
         adapter = ExtrinsicAwareFeatureThenFusionAdapter(
@@ -570,10 +1040,28 @@ def train(args: argparse.Namespace) -> None:
         fused_feature_shape=fused_feature_shape,
         stage_blend=float(args.stage_feature_adapter_blend),
         fusion_blend=float(args.fusion_adapter_blend),
+        stage_adapter_layers=stage_adapter_layers,
+        stage_adapter_modalities=str(args.stage_adapter_modalities),
+        fusion_adapter_enabled=fusion_adapter_enabled,
+        aux_hidden_dim=int(args.aux_hidden_dim),
+        use_stop_state_aux=float(args.stop_state_aux_loss_weight) > 0.0,
+        use_stop_reason_aux=float(args.stop_reason_aux_loss_weight) > 0.0,
+        use_control_aux=float(args.control_loss_weight) > 0.0,
     ).to(device)
     if args.data_parallel and device.type == "cuda" and torch.cuda.device_count() > 1:
         print(f"Using DataParallel on {torch.cuda.device_count()} GPUs", flush=True)
         model = nn.DataParallel(model)
+    # v3-unfreeze: adapt perception backbone to the new sensor geometry.
+    import os as _os_uf, re as _re_uf
+    _uf_inc = [p for p in _os_uf.environ.get('T2D_UNFREEZE_INCLUDE', '').split(',') if p.strip()]
+    _uf_exc = [p for p in _os_uf.environ.get('T2D_UNFREEZE_EXCLUDE', '').split(',') if p.strip()]
+    if _uf_inc:
+        _uf_n = 0
+        for _uf_name, _uf_p in model.named_parameters():
+            if any(_re_uf.search(p, _uf_name) for p in _uf_inc) and not any(_re_uf.search(e, _uf_name) for e in _uf_exc):
+                _uf_p.requires_grad_(True)
+                _uf_n += 1
+        print('[v3-unfreeze] requires_grad=True on %d params include=%r exclude=%r' % (_uf_n, _uf_inc, _uf_exc), flush=True)
     optimizer = torch.optim.AdamW(
         (param for param in model.parameters() if param.requires_grad),
         lr=float(args.lr),
@@ -604,6 +1092,9 @@ def train(args: argparse.Namespace) -> None:
         "lidar_size": int(args.lidar_size),
         "stage_feature_shapes": {key: list(value) for key, value in stage_feature_shapes.items()},
         "fused_feature_shape": list(fused_feature_shape),
+        "stage_adapter_layers": None if stage_adapter_layers is None else [int(v) for v in stage_adapter_layers],
+        "stage_adapter_modalities": str(args.stage_adapter_modalities),
+        "fusion_adapter_enabled": bool(fusion_adapter_enabled),
         "extrinsic_aware": bool(args.extrinsic_aware),
         "source_profile": args.source_profile,
         "extrinsic_vector": [float(v) for v in extrinsic_vector],
@@ -621,6 +1112,9 @@ def train(args: argparse.Namespace) -> None:
                 "val_samples": len(val_ds),
                 "stage_feature_shapes": metadata["stage_feature_shapes"],
                 "fused_feature_shape": metadata["fused_feature_shape"],
+                "stage_adapter_layers": metadata["stage_adapter_layers"],
+                "stage_adapter_modalities": metadata["stage_adapter_modalities"],
+                "fusion_adapter_enabled": metadata["fusion_adapter_enabled"],
                 "tfpp_load_info": load_info,
                 "adapter_init_load_info": load_adapter_info,
                 "peft_lora_modules": peft_lora_modules,
@@ -631,46 +1125,88 @@ def train(args: argparse.Namespace) -> None:
         flush=True,
     )
 
-    best_val = float("inf")
+    if args.selection_metric == "loss":
+        selection_name = "loss"
+    else:
+        selection_name = str(args.selection_metric)
+    selection_mode = str(args.selection_mode)
+    best_score = float("-inf") if selection_mode == "max" else float("inf")
+    best_val_loss = float("inf")
     best_epoch = 0
     stale = 0
     history = []
+    epoch_checkpoint_dir = out_dir / str(args.epoch_checkpoint_dir)
+    if bool(args.save_epoch_checkpoints):
+        epoch_checkpoint_dir.mkdir(parents=True, exist_ok=True)
+
+    def save_task_checkpoint(path: Path, epoch: int, train_metrics: dict, val_metrics: dict, selection_value: float) -> None:
+        raw_model = _raw_task_model(model)
+        torch.save(
+            {
+                "model_state": raw_model.adapter.state_dict(),
+                "peft_lora_state": lora_state_dict(raw_model.net) if int(args.lora_rank) > 0 else {},
+                "aux_state": raw_model.aux_state_dict(),
+                "stage_feature_shapes": stage_feature_shapes,
+                "fused_feature_shape": fused_feature_shape,
+                "metadata": metadata,
+                "epoch": int(epoch),
+                "selection_metric": selection_name,
+                "selection_mode": selection_mode,
+                "selection_value": float(selection_value),
+                "val_metrics": val_metrics,
+                "train_metrics": train_metrics,
+            },
+            path,
+        )
+
     try:
         for epoch in range(1, int(args.epochs) + 1):
             train_metrics = _run_epoch(model, train_loader, optimizer, device, args, train=True, epoch=epoch)
             val_metrics = _run_epoch(model, val_loader, optimizer, device, args, train=False, epoch=epoch)
             history.append({"epoch": epoch, "train": train_metrics, "val": val_metrics})
             val_loss = float(val_metrics["loss"])
+            if selection_name not in val_metrics:
+                raise KeyError(f"selection metric {selection_name!r} not in validation metrics")
+            selection_value = float(val_metrics[selection_name])
+            if selection_mode == "max":
+                improved = selection_value > best_score + float(args.early_stop_min_delta)
+            else:
+                improved = selection_value + float(args.early_stop_min_delta) < best_score
+            display_best = selection_value if improved or not best_epoch else best_score
             print(
                 f"epoch={epoch:03d} train={train_metrics['loss']:.6f} val={val_loss:.6f} "
-                f"best={best_val if best_epoch else val_loss:.6f} "
-                f"xy={val_metrics['xy']:.6f} speed={val_metrics['speed']:.6f} drift={val_metrics['drift']:.6f}",
+                f"select={selection_name}:{selection_value:.6f} best={display_best:.6f} new_best={int(improved)} "
+                f"xy={val_metrics['xy']:.6f} speed={val_metrics['speed']:.6f} "
+                f"closed={val_metrics['closed_loop_proxy']:.6f} risk={val_metrics['behavior_proxy']:.6f} "
+                f"lane={val_metrics['lateral_error']:.6f} prog={val_metrics['progress_error']:.6f} "
+                f"ctrl_closed={val_metrics['controller_closed_loop_proxy']:.6f} "
+                f"ctrl={val_metrics['controller_proxy']:.6f} "
+                f"plan={val_metrics['plan_steer_error']:.6f}/{val_metrics['plan_throttle_error']:.6f}/{val_metrics['plan_brake_error']:.6f} "
+                f"sg={val_metrics['stop_hold_recall']:.3f}/{val_metrics['go_recall']:.3f} "
+                f"hz={val_metrics['hazard_hold_recall']:.3f} "
+                f"plan_sgtb={val_metrics['plan_steer_close']:.3f}/{val_metrics['plan_go_recall']:.3f}/"
+                f"{val_metrics['plan_throttle_close']:.3f}/{val_metrics['plan_brake_recall']:.3f} "
+                f"lr={val_metrics['launch_go_recall']:.3f}/{val_metrics['release_go_recall']:.3f} "
+                f"prior={val_metrics['prior_xy']:.6f}/{val_metrics['prior_speed']:.6f} "
+                f"aux={val_metrics['control']:.6f}/{val_metrics['stop_state_aux']:.6f}/{val_metrics['stop_reason_aux']:.6f} "
+                f"drift={val_metrics['drift']:.6f}",
                 flush=True,
             )
-            if val_loss + float(args.early_stop_min_delta) < best_val:
-                best_val = val_loss
+            if bool(args.save_epoch_checkpoints):
+                epoch_path = epoch_checkpoint_dir / f"epoch_{epoch:03d}.pt"
+                save_task_checkpoint(epoch_path, epoch, train_metrics, val_metrics, selection_value)
+            if improved:
+                best_score = selection_value
+                best_val_loss = val_loss
                 best_epoch = epoch
                 stale = 0
-                raw_model = _raw_task_model(model)
-                torch.save(
-                    {
-                        "model_state": raw_model.adapter.state_dict(),
-                        "peft_lora_state": lora_state_dict(raw_model.net) if int(args.lora_rank) > 0 else {},
-                        "stage_feature_shapes": stage_feature_shapes,
-                        "fused_feature_shape": fused_feature_shape,
-                        "metadata": metadata,
-                        "epoch": epoch,
-                        "val_metrics": val_metrics,
-                        "train_metrics": train_metrics,
-                    },
-                    out_dir / "best_model.pt",
-                )
+                save_task_checkpoint(out_dir / "best_model.pt", epoch, train_metrics, val_metrics, selection_value)
             else:
                 stale += 1
                 if stale >= int(args.early_stop_patience):
                     print(
                         f"early_stop: no val improvement for {stale} epochs "
-                        f"(patience={args.early_stop_patience}, best={best_val:.6f})",
+                        f"(patience={args.early_stop_patience}, {selection_name}={best_score:.6f})",
                         flush=True,
                     )
                     break
@@ -678,7 +1214,14 @@ def train(args: argparse.Namespace) -> None:
         _raw_task_model(model).restore()
 
     (out_dir / "history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
-    summary = {"best_epoch": int(best_epoch), "best_val_loss": float(best_val), "mode": metadata["mode"]}
+    summary = {
+        "best_epoch": int(best_epoch),
+        "best_val_loss": float(best_val_loss),
+        "best_selection_metric": selection_name,
+        "best_selection_mode": selection_mode,
+        "best_selection_value": float(best_score),
+        "mode": metadata["mode"],
+    }
     if (out_dir / "best_model.pt").exists():
         best = torch.load(out_dir / "best_model.pt", map_location="cpu")
         summary.update(best.get("val_metrics", {}))
@@ -707,6 +1250,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hidden-channels", type=int, default=0)
     parser.add_argument("--blocks", type=int, default=2)
     parser.add_argument("--dropout", type=float, default=0.0)
+    parser.add_argument(
+        "--stage-adapter-layers",
+        default="all",
+        help="Stage fusion layers to adapt: all, early:N, or comma-separated indices such as 0,1.",
+    )
+    parser.add_argument(
+        "--stage-adapter-modalities",
+        choices=["all", "camera", "lidar", "none"],
+        default="all",
+        help="Which stage token streams are replaced by the learned adapter output.",
+    )
+    parser.add_argument("--disable-fusion-adapter", action="store_true")
     parser.add_argument("--stage-feature-adapter-blend", type=float, default=1.0)
     parser.add_argument("--fusion-adapter-blend", type=float, default=1.0)
     parser.add_argument("--lora-rank", type=int, default=0)
@@ -720,6 +1275,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--early-stop-patience", type=int, default=6)
     parser.add_argument("--early-stop-min-delta", type=float, default=0.0)
+    parser.add_argument("--selection-metric", default="loss")
+    parser.add_argument("--selection-mode", choices=["min", "max"], default="min")
+    parser.add_argument("--save-epoch-checkpoints", action="store_true")
+    parser.add_argument("--epoch-checkpoint-dir", default="epoch_checkpoints")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--lr", type=float, default=2e-5)
@@ -731,14 +1290,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--xy-loss-weight", type=float, default=0.55)
     parser.add_argument("--yaw-loss-weight", type=float, default=0.03)
     parser.add_argument("--speed-loss-weight", type=float, default=0.80)
+    parser.add_argument("--traj-smooth-loss-weight", type=float, default=0.0)
+    parser.add_argument("--speed-smooth-loss-weight", type=float, default=0.0)
     parser.add_argument("--speed-floor-loss-weight", type=float, default=0.03)
     parser.add_argument("--speed-floor-mps", type=float, default=0.8)
     parser.add_argument("--speed-floor-target-threshold", type=float, default=2.0)
     parser.add_argument("--stop-speed-ceiling-loss-weight", type=float, default=0.35)
     parser.add_argument("--stop-speed-ceiling-mps", type=float, default=0.5)
     parser.add_argument("--stop-speed-target-threshold", type=float, default=0.5)
+    parser.add_argument("--stop-progress-ceiling-m", type=float, default=1.0)
+    parser.add_argument("--go-progress-ratio", type=float, default=0.5)
     parser.add_argument("--stop-loss-weight", type=float, default=0.08)
     parser.add_argument("--feature-drift-loss-weight", type=float, default=0.10)
+    parser.add_argument("--output-prior-xy-loss-weight", type=float, default=0.0)
+    parser.add_argument("--output-prior-speed-loss-weight", type=float, default=0.0)
+    parser.add_argument("--aux-hidden-dim", type=int, default=256)
+    parser.add_argument("--control-loss-weight", type=float, default=0.0)
+    parser.add_argument("--stop-state-aux-loss-weight", type=float, default=0.0)
+    parser.add_argument("--stop-reason-aux-loss-weight", type=float, default=0.0)
     parser.add_argument("--moving-speed-threshold", type=float, default=1.0)
     parser.add_argument("--moving-sample-weight", type=float, default=1.15)
     parser.add_argument("--stopped-sample-weight", type=float, default=1.0)
@@ -753,6 +1322,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--release-sample-weight", type=float, default=1.3)
     parser.add_argument("--release-speed-floor-loss-weight", type=float, default=0.04)
     parser.add_argument("--release-speed-floor-mps", type=float, default=1.2)
+    parser.add_argument("--controller-steer-close-threshold", type=float, default=0.15)
+    parser.add_argument("--controller-throttle-close-threshold", type=float, default=0.20)
+    parser.add_argument("--controller-go-throttle-threshold", type=float, default=0.05)
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--max-train-samples", type=int, default=0)
     parser.add_argument("--max-val-samples", type=int, default=0)

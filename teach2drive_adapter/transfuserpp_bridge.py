@@ -11,6 +11,32 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+import os as _os
+
+# Item-1 (anti causal-confusion / "inertia"): ego-speed input augmentation,
+# applied during TRAINING ONLY (gated by torch.is_grad_enabled -> the prior
+# forward, validation, and the closed-loop agent are all no_grad and untouched).
+# Env-controlled; defaults 0.0 -> fully backward compatible.
+_EGO_SPEED_NOISE_STD = float(_os.environ.get("T2D_EGO_SPEED_NOISE_STD", "0") or 0.0)
+_EGO_SPEED_DROPOUT_P = float(_os.environ.get("T2D_EGO_SPEED_DROPOUT_P", "0") or 0.0)
+
+
+def _augment_ego_vel(ego_vel):
+    """Perturb ego-speed so the policy can't use its own speed as a
+    'if slow -> stay stopped' shortcut. Gaussian noise + random dropout-to-zero."""
+    if not torch.is_grad_enabled():
+        return ego_vel
+    if _EGO_SPEED_NOISE_STD <= 0.0 and _EGO_SPEED_DROPOUT_P <= 0.0:
+        return ego_vel
+    out = ego_vel
+    if _EGO_SPEED_NOISE_STD > 0.0:
+        out = out + torch.randn_like(out) * _EGO_SPEED_NOISE_STD
+    if _EGO_SPEED_DROPOUT_P > 0.0:
+        keep = (torch.rand_like(out) >= _EGO_SPEED_DROPOUT_P).to(out.dtype)
+        out = out * keep
+    return out.clamp_min(0.0)
+
+
 
 @dataclass(frozen=True)
 class TransFuserPPBatchSpec:
@@ -324,6 +350,6 @@ def prepare_transfuserpp_inputs(
         "rgb": camera_to_transfuserpp_rgb(camera, cameras=cameras, config=config, tfpp_camera=tfpp_camera),
         "lidar_bev": lidar_to_transfuserpp_bev(lidar, config=config),
         "target_point": target_point,
-        "ego_vel": scalar[:, :1].contiguous(),
+        "ego_vel": _augment_ego_vel(scalar[:, :1].contiguous()),
         "command": command_from_target_point(target_point, mode=command_mode),
     }
